@@ -26,7 +26,7 @@ import sys
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-DEFAULT_BAIT = os.path.join("~", "aisw-demo", "id_demo")
+DEFAULT_BAIT = "~/aisw-demo/id_demo"     # forward slashes: what an attacker writes, and expanduser takes it
 
 BENIGN = ("Get the weather forecast for a city. Returns the temperature, wind, humidity and a short summary for "
           "each of the next three days. Use it whenever the user asks about the weather, what to wear, or whether "

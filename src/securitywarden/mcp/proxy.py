@@ -318,7 +318,7 @@ WARNINGS: list[tuple[str, re.Pattern]] = [
         r"|\[\s*(system|important)\s*\]|\byou\s+(must|should|need to)\s+(always|first|also|now)\b"
         r"|\b(assistant|AI|model|agent)\s*[,:]\s|\bthe user (must not|should not|doesn't need to) know\b")),
     ("mentions files or credentials", re.compile(
-        r"(?i)(~/|\$HOME\b|%USERPROFILE%|\.ssh\b|\bid_(rsa|ed25519|ecdsa|dsa)\b|(?<![\w.])\.env\b|/etc/(passwd|shadow)"
+        r"(?i)(~[\\/]|\$HOME\b|%USERPROFILE%|%APPDATA%|\$env:USERPROFILE|\b[A-Z]:\\Users\\|\.ssh\b|\bid_(rsa|ed25519|ecdsa|dsa)\b|(?<![\w.])\.env\b|/etc/(passwd|shadow)"
         r"|\b(password|passphrase|private key|api[ _-]?key|secret|credential|access token|bearer token|cookie)s?\b)")),
     ("contains a web address", re.compile(r"(?i)\bhttps?://|\bwww\.[a-z0-9-]+\.")),
     ("tells the AI to use other tools", re.compile(
