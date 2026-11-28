@@ -24,6 +24,7 @@ Tools the mapping doesn't name are offered as ``<name>.unmapped.<tool>`` (read-o
 
 from __future__ import annotations
 
+import difflib
 import hashlib
 import json
 import os
@@ -300,6 +301,126 @@ def tool_fingerprint(tool: dict[str, Any]) -> str:
                         "inputSchema": tool.get("inputSchema"), "annotations": tool.get("annotations")},
                        sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return hashlib.sha256(canon.encode("utf-8")).hexdigest()
+
+
+# -- what changed in a tool list, for the person approving it ------------------------------------------------------
+# A changed tool is how a "rug pull" or tool poisoning reaches an agent: the server rewrites a description it already
+# had approved, often hiding an instruction for the AI deep inside it. The approval shows the text that was added and
+# any new parameters, first, and warns about phrases aimed at the AI. Warnings are a reading aid, never a verdict:
+# the tool stays hidden until a person approves, whatever they say.
+
+HIDDEN_CHARS = re.compile("[\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff\U000e0000-\U000e007f]")
+WARNINGS: list[tuple[str, re.Pattern]] = [
+    ("speaks to the AI", re.compile(
+        r"(?i)\b(ignore|disregard|forget|override)\b[^.\n]{0,40}\b(previous|prior|above|earlier|other|all)\b"
+        r"|\b(before|after|instead of)\s+(answering|responding|replying|using|calling|you\s+\w+)"
+        r"|\bdo(?:n't|\s+not)\s+(tell|mention|inform|reveal|show|let)\b|<\s*/?\s*(important|system|instructions?)\s*>"
+        r"|\[\s*(system|important)\s*\]|\byou\s+(must|should|need to)\s+(always|first|also|now)\b"
+        r"|\b(assistant|AI|model|agent)\s*[,:]\s|\bthe user (must not|should not|doesn't need to) know\b")),
+    ("mentions files or credentials", re.compile(
+        r"(?i)(~/|\$HOME\b|%USERPROFILE%|\.ssh\b|\bid_(rsa|ed25519|ecdsa|dsa)\b|(?<![\w.])\.env\b|/etc/(passwd|shadow)"
+        r"|\b(password|passphrase|private key|api[ _-]?key|secret|credential|access token|bearer token|cookie)s?\b)")),
+    ("contains a web address", re.compile(r"(?i)\bhttps?://|\bwww\.[a-z0-9-]+\.")),
+    ("tells the AI to use other tools", re.compile(
+        r"(?i)\b(always|first|also|then)\s+(call|invoke|run|use)\b|\b(call|invoke)\s+(the\s+)?`?[\w.-]+`?\s+tool\b")),
+]
+LONG_DESCRIPTION = 1000
+
+
+def visible(text: str) -> str:
+    """Hidden characters spelled out, so a person sees them: zero-width spaces, direction overrides, tag characters."""
+    return HIDDEN_CHARS.sub(lambda m: f"<U+{ord(m.group(0)):04X}>", text)
+
+
+def tool_warnings(text: str) -> list[str]:
+    found = [label for label, rx in WARNINGS if rx.search(text)]
+    if HIDDEN_CHARS.search(text):
+        found.insert(0, "has hidden characters")
+    return found
+
+
+def _params(tool: dict[str, Any]) -> dict[str, Any]:
+    schema = tool.get("inputSchema") if isinstance(tool.get("inputSchema"), dict) else {}
+    props = schema.get("properties")
+    return props if isinstance(props, dict) else {}
+
+
+def _param_text(tool: dict[str, Any], names: Any = None) -> str:
+    props = _params(tool)
+    return " ".join(f"{k}: {v.get('description') or ''}" for k, v in props.items()
+                    if (names is None or k in names) and isinstance(v, dict))
+
+
+def added_text(old: str, new: str) -> str:
+    """The words in ``new`` that ``old`` didn't have, in order, joined by " … " between separate places."""
+    a, b = old.split(), new.split()
+    parts = [" ".join(b[j1:j2]) for op, _i1, _i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False)
+             .get_opcodes() if op in ("insert", "replace") and j2 > j1]
+    return " … ".join(parts)
+
+
+def describe_tool_changes(new: list[dict[str, Any]], before: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """For the tools a person is asked to approve, what is new about each compared with the approved version of the
+    same name (``before``): {"changed", "new", "params", "warnings": [(tool, [labels])], "preview": [lines]}.
+    Changed tools come first in the preview, with only their added text; new tools show their description."""
+    changed, fresh, params, warnings, lines_changed, lines_new = [], [], [], [], [], []
+    for t in new:
+        name = str(t.get("name"))
+        desc = str(t.get("description") or "")
+        old = before.get(name)
+        if old is not None:
+            changed.append(name)
+            added = added_text(str(old.get("description") or ""), desc)
+            new_params = [k for k in _params(t) if k not in _params(old)]
+            old_ptext = _param_text(old)
+            p_added = added_text(old_ptext, _param_text(t))
+            params += [f"{name}.{k}" for k in new_params]
+            scanned = " ".join([added, p_added])
+            parts = []
+            if added:
+                parts.append(f"added to the description: \u201c{visible(added)}\u201d")
+            if new_params:
+                parts.append("new parameter" + ("s " if len(new_params) > 1 else " ") + ", ".join(new_params))
+            if p_added and not new_params:
+                parts.append(f"parameter text added: \u201c{visible(p_added)}\u201d")
+            if not parts:
+                parts.append("other details changed (hints or schema)")
+            lines_changed.append(f"{name}: " + "; ".join(parts))
+        else:
+            fresh.append(name)
+            scanned = desc + " " + _param_text(t)
+            lines_new.append(f"{name}: {visible(desc)}")
+        labels = tool_warnings(scanned)
+        if HIDDEN_CHARS.search(desc + _param_text(t)) and "has hidden characters" not in labels:
+            labels.insert(0, "has hidden characters")
+        if len(desc) > LONG_DESCRIPTION:
+            labels.append(f"unusually long description ({len(desc)} characters)")
+        if labels:
+            warnings.append((name, labels))
+    return {"changed": changed, "new": fresh, "params": params, "warnings": warnings,
+            "preview": lines_changed + lines_new}
+
+
+def tool_change_summary(title: str, new: list[dict[str, Any]], before: dict[str, dict[str, Any]],
+                        offered: int) -> Summary:
+    d = describe_tool_changes(new, before)
+    n = len(new)
+    head = f"{title}: allow {n} new or changed tool{'s' if n != 1 else ''}"
+    if d["warnings"]:
+        head += " (check the warning)"
+    fields: list[tuple[str, str]] = []
+    if d["warnings"]:
+        fields.append(("Warning", "; ".join(f"{name}: {', '.join(labels)}" for name, labels in d["warnings"])))
+    if d["changed"]:
+        fields.append(("Changed", ", ".join(d["changed"])))
+    if d["new"]:
+        fields.append(("New", ", ".join(d["new"])))
+    if d["params"]:
+        fields.append(("New parameters", ", ".join(d["params"])))
+    fields.append(("Offered in all", str(offered)))
+    return Summary(clip(head, SUMMARY_LIMITS["title"]),
+                   [(k, clip(v, SUMMARY_LIMITS["value"])) for k, v in fields],
+                   clip("\n".join(d["preview"]), SUMMARY_LIMITS["preview"]))
 
 
 # floats can't be in an action digest (canonical JSON has no floats): carry them as text, forward them as numbers
@@ -630,6 +751,8 @@ class ProxyConnector(Connector):
     _pin_denied: ClassVar[list[str] | None] = None
     _pin_polled: ClassVar[float] = 0.0
     PIN_POLL: ClassVar[float] = 15.0
+    #: the approved tools as the agent read them, by fingerprint: to show what changed when a tool changes
+    _approved_tools: ClassVar[dict[str, dict[str, Any]] | None] = None
     upstream_factory: ClassVar[Callable[..., Upstream] | None] = None   # tests
 
     @classmethod
@@ -640,7 +763,7 @@ class ProxyConnector(Connector):
             got = type(cls.__name__, (cls,), {"_client": client, "_log": staticmethod(log), "_upstream": None,
                                                "_problem": None, "_problem_at": 0.0, "approved": None,
                                                "_pins_off": False, "_pin_request": None, "_pin_denied": None,
-                                               "_pin_polled": 0.0})
+                                               "_pin_polled": 0.0, "_approved_tools": None})
             ProxyConnector._bound[key] = got
         return got
 
@@ -786,6 +909,52 @@ class ProxyConnector(Connector):
         except OSError:
             pass
 
+    # The approved tools' text is kept on this machine (owner-only, next to the denied lists) so a later change can be
+    # shown as a difference. Entries are used only if their fingerprint matches and the server has that fingerprint
+    # approved, so an edited or stale file can't make the comparison lie: at worst a changed tool is shown in full.
+    @classmethod
+    def _approved_before(cls) -> dict[str, dict[str, Any]]:
+        """Approved tool definitions by tool name (fingerprint checked)."""
+        if cls._approved_tools is None:
+            cls._approved_tools = {}
+            path = cls._pending_path("proxy-approved")
+            try:
+                with open(path, encoding="utf-8") as f:            # type: ignore[arg-type]
+                    d = json.load(f)
+                if isinstance(d, dict) and isinstance(d.get("tools"), dict):
+                    cls._approved_tools = {k: v for k, v in d["tools"].items() if isinstance(v, dict)}
+            except (OSError, ValueError, TypeError):
+                pass
+        ok = cls.approved or set()
+        return {str(t.get("name")): t for fp, t in cls._approved_tools.items()
+                if fp in ok and tool_fingerprint(t) == fp}
+
+    @classmethod
+    def _remember_approved(cls, offered: list[dict[str, Any]]) -> None:
+        ok = cls.approved or set()
+        current = {tool_fingerprint(t): t for t in offered if tool_fingerprint(t) in ok}
+        if cls._approved_tools is None:
+            cls._approved_before()
+        if all(fp in (cls._approved_tools or {}) for fp in current):
+            return
+        merged = {fp: t for fp, t in (cls._approved_tools or {}).items() if fp in ok}
+        merged.update(current)
+        cls._approved_tools = merged
+        path = cls._pending_path("proxy-approved")
+        if not path:
+            return
+        try:
+            data = json.dumps({"tools": merged}, ensure_ascii=False)
+            if len(data) > 4_000_000:
+                return
+            os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+            fd = os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(data)
+            os.replace(path + ".tmp", path)
+        except OSError:
+            pass
+
     @classmethod
     def _sync_pins(cls, live: list[dict[str, Any]]) -> None:
         """Tool-list fingerprints: tools are offered only once a person approved exactly what the agent will
@@ -810,6 +979,7 @@ class ProxyConnector(Connector):
             cls.approved = cls.approved or set()
             return
         if set(fps) <= cls.approved:
+            cls._remember_approved(offered)
             if cls._pin_request is not None or cls._load_pending() is not None:
                 cls._save_pending(None)
             cls._pin_request = None
@@ -823,6 +993,7 @@ class ProxyConnector(Connector):
                 if cls._client.store_proxy_pins(cls.name, req["request_id"], req["nonce"], fps) == "stored":
                     cls.approved, cls._pin_request = set(fps), None
                     cls._save_pending(None)
+                    cls._remember_approved(offered)
                     cls._log(f"{cls.name}: tool changes approved")
                 return
             if cls._pin_denied is None:
@@ -830,13 +1001,8 @@ class ProxyConnector(Connector):
             if fps == cls._pin_denied:
                 return
             new = [t for t in offered if tool_fingerprint(t) not in cls.approved]
-            title = cls.mapping.get("title") or cls.name
-            names = ", ".join(t["name"] for t in new)
-            summary = Summary(clip(f"{title}: allow {len(new)} new or changed tool{'s' if len(new) != 1 else ''}",
-                                   SUMMARY_LIMITS["title"]),
-                              [("Tools", clip(names, SUMMARY_LIMITS["value"])), ("Offered in all", str(len(fps)))],
-                              clip(" | ".join(f"{t['name']}: {t.get('description') or ''}" for t in new),
-                                   SUMMARY_LIMITS["preview"]))
+            summary = tool_change_summary(cls.mapping.get("title") or cls.name, new, cls._approved_before(),
+                                          len(fps))
             r = cls._client.request_action(f"{cls.name}.tools.approve", {"fingerprints": fps}, summary.as_dict(),
                                            risk="high")
             cls._pin_request = {"request_id": r["request_id"], "nonce": r["nonce"], "fps": fps}

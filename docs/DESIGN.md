@@ -530,6 +530,14 @@ also after a restart (0.7.2): its fingerprints are kept in `proxy-denied/<token 
 requests (`proxy-pending/`), mode 600. Deleting that file only means being asked again; writing one only keeps tools
 hidden, so it can't offer a tool nobody approved.
 
+The request's summary (0.7.18) shows what changed against the approved version of each tool, so an instruction
+buried deep in a long description is what the person sees first: changed tools list the words added to the
+description (a word-level diff) and new parameters; new tools their description; hidden characters are written as
+`<U+200B>`; a `Warning` field names phrases that address the AI, mention files or credentials, contain web addresses
+or direct other tool calls. The approved tools' text is kept in `proxy-approved/<token id>-<name>.json` (mode 600)
+for the comparison; an entry counts only if its fingerprint matches its content and is approved on the server, so an
+edited file can only make a change show in full, never hide one.
+
 ## Connector distribution
 
 Connectors are chosen **per token** on the website instead of being installed on each machine: a project makes
