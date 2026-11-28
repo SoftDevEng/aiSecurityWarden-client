@@ -51,6 +51,14 @@ server adds a tool or changes one, the agent doesn't see it until you approve th
 quietly telling the agent to do new things. Tools you didn't approve stay hidden; tools that didn't change keep
 working.
 
+The request shows **what changed**, not the whole list again: for a changed tool, only the text added to its
+description and any new parameters; for a new tool, its description. Hidden characters (zero-width spaces, direction
+overrides) are spelled out, and a **Warning** line flags added text that speaks to the AI ("ignore previous...",
+"before answering...", "don't tell the user"), mentions files or credentials, contains a web address or tells the AI
+to use other tools. Warnings help you read; they decide nothing. Approving a changed tool list always asks, whatever
+your rules. To see a "rug pull" (a server that turns after you trusted it) caught, try
+[the demo](../examples/demos/rug-pull/).
+
 Tools the mapping file doesn't name are offered as `github.unmapped.<tool>`, so a rule like `github.read.*=allow`
 never covers them, whatever the server says about them.
 
