@@ -14,6 +14,7 @@ Actions and their risk (the token's rules in aiSecurityWarden decide what asks a
     youtube.comment.reply, youtube.comment.moderate            medium  public replies; hold, publish or reject
                                                                         (banning the author makes it high)
     youtube.upload                                             medium  always uploaded as private
+    youtube.caption.upload                                     medium  add or replace a caption track
     youtube.publish, youtube.delete                            high    always one approval each
 
 Uploads: videos uploaded through the API from a Google Cloud project that hasn't passed YouTube's API compliance
@@ -37,6 +38,7 @@ import re
 import sys
 import time
 import urllib.parse
+import uuid
 from typing import Any
 
 import httpx
@@ -75,6 +77,10 @@ CATEGORY_RE = re.compile(r"^[0-9]{1,3}$")
 VIDEO_TYPES = {".mp4": "video/mp4", ".mov": "video/quicktime", ".m4v": "video/x-m4v", ".webm": "video/webm",
                ".mkv": "video/x-matroska", ".avi": "video/x-msvideo", ".wmv": "video/x-ms-wmv",
                ".mpg": "video/mpeg", ".mpeg": "video/mpeg", ".flv": "video/x-flv", ".3gp": "video/3gpp"}
+CAPTION_TYPES = {".srt": "application/x-subrip", ".vtt": "text/vtt", ".sbv": "text/plain",
+                 ".ttml": "application/ttml+xml", ".dfxp": "application/ttml+xml"}
+MAX_CAPTION = 10 * 1024 ** 2
+LANG_RE = re.compile(r"^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8}){0,3}$")
 IMAGE_TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png"}
 MAX_VIDEO = 20 * 1024 ** 3          # 20 GB (YouTube allows more; an agent shouldn't need it)
 MAX_THUMB = 2 * 1024 ** 2           # YouTube's limit
@@ -107,6 +113,7 @@ class YouTube(Connector):
     suggested_rules = ("youtube.read.*=allow", "youtube.playlist.add=window:30m", "youtube.update=each",
                        "youtube.thumbnail=each", "youtube.playlist.create=each", "youtube.playlist.remove=each",
                        "youtube.comment.reply=each", "youtube.comment.moderate=each", "youtube.upload=each",
+                       "youtube.caption.upload=each",
                        "youtube.publish=each", "youtube.delete=each")
     transport: httpx.BaseTransport | None = None      # tests replace Google with a fake
 
@@ -584,6 +591,86 @@ class YouTube(Connector):
         self._call("POST", f"{API}/comments/setModerationStatus", params=params)
         return {"moderated": len(a["ids"]), "status": a["status"]}
 
+    # -- captions --------------------------------------------------------------------------
+
+    @tool("Add a caption track (subtitles) to a video, or replace an existing track's text with replace_caption_id "
+          "(from youtube_captions). Give a caption file in the outbox (.srt, .vtt, .sbv, .ttml), or text you wrote "
+          "with format srt or vtt. YouTube publishes the track with the video unless draft is true.",
+          action="youtube.caption.upload", risk="medium",
+          params={"video_id": _VID, "path": _PATH,
+                  "text": {"type": "string", "description": "Caption text you wrote (instead of path)."},
+                  "format": {"type": "string", "enum": ["srt", "vtt"], "description": "The format of text."},
+                  "language": {"type": "string", "description": "Language code, e.g. en, en-US, es."},
+                  "name": {"type": "string", "description": "Track name shown to viewers (optional)."},
+                  "replace_caption_id": {"type": "string", "description": "Replace this track instead of adding one."},
+                  "draft": {"type": "boolean", "description": "Keep the track hidden from viewers. Default false."}},
+          required=["video_id"])
+    def caption_upload(self, video_id: str, path: str = "", text: str = "", format: str = "", language: str = "",
+                       name: str = "", replace_caption_id: str = "", draft: bool = False) -> Plan:
+        _check_video(video_id)
+        if bool(path) == bool(text):
+            raise ToolError("Give either path (a caption file in the outbox) or text, not both.")
+        replace = replace_caption_id.strip()
+        if replace:
+            _check(COMMENT_RE, replace, "caption id (from youtube_captions)")
+        elif not LANG_RE.match(language or ""):
+            raise ToolError("Give the track's language code, e.g. en or en-US.")
+        if len(name) > 150 or "\n" in name or "\r" in name:
+            raise ToolError("The track name must be one line (150 characters at most).")
+        a: dict[str, Any] = {"video": video_id, "replace": replace, "language": language, "name": name.strip(),
+                             "draft": bool(draft)}
+        if path:
+            f = _file(path, CAPTION_TYPES, MAX_CAPTION, "caption file")
+            data = mailfiles.read_path(f["path"], MAX_CAPTION)
+            a["file"] = f
+            sample = _caption_text(data, os.path.splitext(f["name"])[1].lower())
+            what = _describe(f)
+        else:
+            fmt = format.lower()
+            if fmt not in ("srt", "vtt"):
+                raise ToolError("With text, give format srt or vtt.")
+            raw = text.encode("utf-8")
+            if len(raw) > MAX_CAPTION:
+                raise ToolError("The caption text is too long (10 MB at most).")
+            sample = _caption_text(raw, "." + fmt)
+            a["text"], a["format"] = text, fmt
+            what = f"captions.{fmt} · {mailfiles.size_text(len(raw))} (text written by the agent)"
+        title = self._one_video(video_id, "snippet").get("snippet", {}).get("title", "")
+        fields = [("Video", f"{title} ({video_id})"), ("Captions", what)]
+        fields.append(("Replaces track", replace) if replace else ("Language", language))
+        if a["name"]:
+            fields.append(("Track name", a["name"]))
+        fields.append(("Visible to viewers", "no (draft)" if draft else "yes"))
+        verb = "Replace a caption track" if replace else "Add captions"
+        return Plan(a, Summary(verb, fields, preview=sample[:1500] or None), self._caption_upload)
+
+    def _caption_upload(self, a: dict[str, Any]) -> Any:
+        if "file" in a:
+            f = a["file"]
+            data = mailfiles.read_path(f["path"], MAX_CAPTION)
+            if len(data) != f["size"] or hashlib.sha256(data).hexdigest() != f["sha256"]:
+                raise ToolError(f"{f['name']} changed after it was approved. Ask again.")
+            ctype = f["type"]
+        else:
+            data = a["text"].encode("utf-8")
+            ctype = CAPTION_TYPES["." + a["format"]]
+        if a["replace"]:
+            meta: dict[str, Any] = {"id": a["replace"], "snippet": {"isDraft": a["draft"]}}
+            method = "PUT"
+        else:
+            meta = {"snippet": {"videoId": a["video"], "language": a["language"], "name": a["name"],
+                                "isDraft": a["draft"]}}
+            method = "POST"
+        boundary = "sw-" + uuid.uuid4().hex
+        while boundary.encode() in data:
+            boundary = "sw-" + uuid.uuid4().hex
+        body = (f"--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{json.dumps(meta)}\r\n"
+                f"--{boundary}\r\nContent-Type: {ctype}\r\n\r\n").encode() + data + f"\r\n--{boundary}--\r\n".encode()
+        r = self._call(method, f"{UPLOAD}/captions", params={"part": "snippet", "uploadType": "multipart"},
+                       content=body, extra_headers={"Content-Type": f"multipart/related; boundary={boundary}"})
+        return {"caption_id": r.get("id"), "video_id": a["video"], "replaced": bool(a["replace"]),
+                "draft": a["draft"]}
+
     # -- helpers ---------------------------------------------------------------------------
 
     def _my_channel(self) -> dict[str, Any]:
@@ -767,6 +854,24 @@ class _open_checked:
 
     def __exit__(self, *exc: object) -> None:
         self.fh.close()
+
+
+def _caption_text(data: bytes, ext: str) -> str:
+    """The caption file's text, checked enough to catch the wrong kind of file. Used for the approval preview."""
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise ToolError("Caption files must be UTF-8 text.") from None
+    if "\x00" in text or not text.strip():
+        raise ToolError("That isn't a caption file (empty or binary).")
+    head = text.lstrip()[:200]
+    if ext == ".vtt" and not head.startswith("WEBVTT"):
+        raise ToolError("A .vtt caption file starts with WEBVTT.")
+    if ext == ".srt" and not re.search(r"\d{1,2}:\d{2}:\d{2}[,.]\d{3}\s*-->", text[:2000]):
+        raise ToolError("That doesn't look like SRT captions (no 00:00:00,000 --> timestamps).")
+    if ext in (".ttml", ".dfxp") and "<tt" not in text[:2000]:
+        raise ToolError("That doesn't look like TTML captions.")
+    return text
 
 
 def _describe(f: dict[str, Any]) -> str:

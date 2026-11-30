@@ -8,8 +8,9 @@ What you end up with (the suggested rules):
 - The agent reads freely: the channel, videos (private and scheduled ones too), playlists, comments, caption text
   (transcripts) and YouTube Analytics.
 - Adding a video to a playlist asks once, then is allowed for 30 minutes.
-- Changing a title, description, tags or thumbnail, creating or emptying playlists, replying to comments and
-  moderating them ask every time, showing you exactly what changes.
+- Changing a title, description, tags or thumbnail, adding or replacing caption tracks, creating or emptying
+  playlists, replying to comments and moderating them ask every time, showing you exactly what changes (for
+  captions, the start of the caption text).
 - Publishing, scheduling and deleting are high risk: they always ask, one at a time, even if a rule says allow.
 - Your rules live in aiSecurityWarden, not on the agent's machine.
 
@@ -64,7 +65,11 @@ sw-mcp tools --connector youtube           # the tools, actions, risks and sugge
 sw-mcp call youtube_videos limit=5         # try one by hand
 ```
 
-Files (videos, thumbnails) come only from the aiSecurityWarden outbox folder (`sw-mcp tools` shows where), the
+Captions: `youtube_caption_upload` adds a track (`.srt`, `.vtt`, `.sbv`, `.ttml` from the outbox, or SRT/VTT text
+the agent wrote) in a language you name, or replaces an existing track's text (`replace_caption_id` from
+`youtube_captions`). `draft: true` keeps it hidden from viewers. Each upload costs 400 quota units.
+
+Files (videos, thumbnails, caption files) come only from the aiSecurityWarden outbox folder (`sw-mcp tools` shows where), the
 same as Gmail attachments. Each file's name, size and SHA-256 are in what you approve, and the file is checked
 again when the action runs: a file changed after you approved it is refused (an upload already sent is removed).
 
@@ -78,6 +83,7 @@ again when the action runs: a file changed after you approved it is refused (an 
 | playlist_create, playlist_remove | `youtube.playlist.create` / `.remove` | medium | each |
 | comment_reply, comment_moderate | `youtube.comment.reply` / `.moderate` | medium (banning: high) | each |
 | upload | `youtube.upload` | medium | each |
+| caption_upload | `youtube.caption.upload` | medium | each |
 | publish, delete | `youtube.publish`, `youtube.delete` | high | each (always) |
 
 Scopes: `youtube.force-ssl` (manage the channel's videos, playlists, comments and captions) and
