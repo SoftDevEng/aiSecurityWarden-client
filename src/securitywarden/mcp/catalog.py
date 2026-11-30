@@ -8,7 +8,8 @@ import json
 from typing import Any
 
 # "module:Class" for a connector; "mapping:<file>" for an approval proxy (mcp/mappings/<file>.swproxy)
-BUILTIN = {"gmail": "securitywarden.mcp.gmail:Gmail", "github": "mapping:github"}
+BUILTIN = {"gmail": "securitywarden.mcp.gmail:Gmail", "github": "mapping:github",
+           "youtube": "securitywarden.mcp.youtube:YouTube"}
 
 
 def load_builtin(name: str) -> Any:

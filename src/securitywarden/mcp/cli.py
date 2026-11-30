@@ -4,6 +4,7 @@
     sw-mcp serve --config ~/.config/sw/mcp.json
     sw-mcp tools [--connector gmail]                # what the agent will see, with actions and risks
     sw-mcp login gmail                              # one-time Google sign-in for the Gmail connector
+    sw-mcp login youtube                            # the same for the YouTube connector
     sw-mcp call gmail_search query=is:unread limit=5    # try one tool by hand (waits for approval)
     sw-mcp setup --token-file ~/.config/securitywarden/gmail-token   # store the token from a setup code
     sw-mcp pack notes                                # pack a connector to upload on the website
@@ -860,7 +861,7 @@ def main(argv: list[str] | None = None) -> None:
     sk.add_argument("--force", action="store_true", help="replace a SKILL.md there that this command didn't write")
     sk.add_argument("-o", "--output", help="zip: the file to write (default: aisecuritywarden-skill.zip)")
     sk.set_defaults(fn=cmd_skill)
-    lg = sub.add_parser("login", help="one-time sign-in for a connector (e.g. gmail)")
+    lg = sub.add_parser("login", help="one-time sign-in for a connector (gmail, youtube)")
     lg.add_argument("connector_name")
     common(lg, connectors=False)
     lg.add_argument("--project", help="store the result in this project with the admin credential")

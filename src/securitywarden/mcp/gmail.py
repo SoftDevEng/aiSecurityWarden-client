@@ -795,55 +795,62 @@ class Gmail(Connector):
     def login(cls, args: Any) -> None:
         """Google sign-in in the browser (loopback + PKCE), once. The refresh token goes to aiSecurityWarden."""
         client_id, client_secret = _oauth_client(args)
-        verifier, challenge = crypto.pkce_pair()
-        state = crypto.new_nonce()
-        got: dict[str, str] = {}
-        done = threading.Event()
-
-        class Handler(http.server.BaseHTTPRequestHandler):
-            def do_GET(self) -> None:  # noqa: N802
-                q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(self.path).query))
-                if q.get("state") != state:
-                    self.send_response(400)
-                    self.end_headers()
-                    return
-                got.update(q)
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.end_headers()
-                self.wfile.write(b"<p>aiSecurityWarden: done. You can close this tab and go back to the terminal.</p>")
-                done.set()
-
-            def log_message(self, *a: Any) -> None:
-                pass
-
-        srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
-        redirect = f"http://127.0.0.1:{srv.server_port}"
-        url = AUTH_URL + "?" + urllib.parse.urlencode({
-            "client_id": client_id, "redirect_uri": redirect, "response_type": "code", "scope": " ".join(SCOPES),
-            "access_type": "offline", "prompt": "consent", "state": state,
-            "code_challenge": challenge, "code_challenge_method": "S256"})
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
-        print("Sign in with the Google account the agent should use, and allow access:\n\n  " + url + "\n",
-              file=sys.stderr)
-        if not getattr(args, "no_browser", False):
-            webbrowser.open(url)
-        try:
-            if not done.wait(600):
-                raise SystemExit("sw-mcp: no answer from Google within 10 minutes")
-        finally:
-            srv.shutdown()
-        if "code" not in got:
-            raise SystemExit(f"sw-mcp: Google sign-in failed: {got.get('error', 'no code')}")
-        r = httpx.post(TOKEN_URL, data={"grant_type": "authorization_code", "code": got["code"],
-                                        "client_id": client_id, "client_secret": client_secret,
-                                        "redirect_uri": redirect, "code_verifier": verifier}, timeout=30)
-        data = _json(r)
-        if r.status_code != 200 or not data.get("refresh_token"):
-            raise SystemExit(f"sw-mcp: Google didn't give a refresh token ({data.get('error', r.status_code)})")
+        data = loopback_signin(args, client_id, client_secret, SCOPES)
         who = httpx.get(API + "/profile", headers={"Authorization": f"Bearer {data['access_token']}"},
                         timeout=30).json().get("emailAddress", "your account")
         _store_refresh_token(args, data["refresh_token"], who)
+
+
+def loopback_signin(args: Any, client_id: str, client_secret: str, scopes: tuple[str, ...]) -> dict[str, Any]:
+    """A one-time Google sign-in in this computer's browser (loopback redirect, PKCE, state). Returns Google's token
+    reply, which has a refresh token. Shared by the Google connectors (Gmail, YouTube)."""
+    verifier, challenge = crypto.pkce_pair()
+    state = crypto.new_nonce()
+    got: dict[str, str] = {}
+    done = threading.Event()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(self.path).query))
+            if q.get("state") != state:
+                self.send_response(400)
+                self.end_headers()
+                return
+            got.update(q)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(b"<p>aiSecurityWarden: done. You can close this tab and go back to the terminal.</p>")
+            done.set()
+
+        def log_message(self, *a: Any) -> None:
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    redirect = f"http://127.0.0.1:{srv.server_port}"
+    url = AUTH_URL + "?" + urllib.parse.urlencode({
+        "client_id": client_id, "redirect_uri": redirect, "response_type": "code", "scope": " ".join(scopes),
+        "access_type": "offline", "prompt": "consent", "state": state,
+        "code_challenge": challenge, "code_challenge_method": "S256"})
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    print("Sign in with the Google account the agent should use, and allow access:\n\n  " + url + "\n",
+          file=sys.stderr)
+    if not getattr(args, "no_browser", False):
+        webbrowser.open(url)
+    try:
+        if not done.wait(600):
+            raise SystemExit("sw-mcp: no answer from Google within 10 minutes")
+    finally:
+        srv.shutdown()
+    if "code" not in got:
+        raise SystemExit(f"sw-mcp: Google sign-in failed: {got.get('error', 'no code')}")
+    r = httpx.post(TOKEN_URL, data={"grant_type": "authorization_code", "code": got["code"],
+                                    "client_id": client_id, "client_secret": client_secret,
+                                    "redirect_uri": redirect, "code_verifier": verifier}, timeout=30)
+    data = _json(r)
+    if r.status_code != 200 or not data.get("refresh_token"):
+        raise SystemExit(f"sw-mcp: Google didn't give a refresh token ({data.get('error', r.status_code)})")
+    return data
 
 
 # ---------------------------------------------------------------------------
@@ -1048,15 +1055,17 @@ def _has_token(args: Any) -> bool:
         return False
 
 
-def _oauth_client(args: Any) -> tuple[str, str]:
-    """The OAuth client id and secret: from the bot's aiSecurityWarden project if a token is set up, else asked."""
+def _oauth_client(args: Any, prefix: str = "GMAIL") -> tuple[str, str]:
+    """The OAuth client id and secret (<prefix>_CLIENT_ID / _CLIENT_SECRET): from the bot's aiSecurityWarden project
+    if a token is set up, else asked."""
     from .cli import _client, _config
     if _has_token(args):
         try:
             s = _client(args, _config(args)).fetch()
-            if s.get("GMAIL_CLIENT_ID") and s.get("GMAIL_CLIENT_SECRET"):
-                print("Using GMAIL_CLIENT_ID and GMAIL_CLIENT_SECRET from aiSecurityWarden.", file=sys.stderr)
-                return s["GMAIL_CLIENT_ID"], s["GMAIL_CLIENT_SECRET"]
+            cid, cs = f"{prefix}_CLIENT_ID", f"{prefix}_CLIENT_SECRET"
+            if s.get(cid) and s.get(cs):
+                print(f"Using {cid} and {cs} from aiSecurityWarden.", file=sys.stderr)
+                return s[cid], s[cs]
         except Exception as e:  # noqa: BLE001
             print(f"sw-mcp: couldn't read them from aiSecurityWarden ({e}); asking instead.", file=sys.stderr)
     print("Google OAuth client ID: ", end="", file=sys.stderr, flush=True)   # stdout carries only the token
@@ -1067,7 +1076,8 @@ def _oauth_client(args: Any) -> tuple[str, str]:
     return cid, secret
 
 
-def _store_refresh_token(args: Any, token: str, who: str) -> None:
+def _store_refresh_token(args: Any, token: str, who: str, name: str = "GMAIL_REFRESH_TOKEN",
+                         what: str = "the mailbox") -> None:
     if getattr(args, "project", None):
         from ..client.api import SecurityWardenClient
         from ..client.cli import DEFAULT_ADMIN_FILE, _read_cred_file
@@ -1078,11 +1088,11 @@ def _store_refresh_token(args: Any, token: str, who: str) -> None:
         from ..client.cli import TerminalSecondFactor
         admin = SecurityWardenClient(url, _read_cred_file(path), second_factor=TerminalSecondFactor(),
                                      verify=getattr(args, "ca_bundle", None) or os.environ.get("SW_CA_BUNDLE") or True)
-        admin.set_secret(args.project, "GMAIL_REFRESH_TOKEN", token)
-        print(f"Signed in as {who}. Stored GMAIL_REFRESH_TOKEN in project {args.project}.", file=sys.stderr)
+        admin.set_secret(args.project, name, token)
+        print(f"Signed in as {who}. Stored {name} in project {args.project}.", file=sys.stderr)
         return
-    print(f"Signed in as {who}.\n\nAdd this to the bot's aiSecurityWarden project as the secret GMAIL_REFRESH_TOKEN "
-          "(website: the project's Secrets tab). It's shown once and gives access to the mailbox: don't save it "
+    print(f"Signed in as {who}.\n\nAdd this to the bot's aiSecurityWarden project as the secret {name} "
+          f"(website: the project's Secrets tab). It's shown once and gives access to {what}: don't save it "
           "anywhere else, and clear this terminal afterwards.\n", file=sys.stderr)
     print(token)
     sys.stdout.flush()
