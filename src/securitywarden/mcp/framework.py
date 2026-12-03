@@ -339,6 +339,10 @@ class Hub:
         self._requested: list[type[Connector]] = []   # the classes last asked for (set_connectors)
         self._stale: dict[str, str] = {}          # request id -> tool, for actions dropped by a connector update
         self.policy: dict[str, Any] | None = None  # the token's action rules, when the server sends them
+        # Asks the person in the agent's own app (its terminal or chat) through MCP elicitation, for requests the
+        # server lets be answered there (the token's action policy lists agent_app). Set by the MCP server when
+        # the agent app supports it: (message) -> "approve" | "deny" | None (not answered there).
+        self.ask_here: Callable[[str], str | None] | None = None
         # The tools last offered for this token, remembered on this machine (names, descriptions, schemas; no
         # secrets, no connector code). Offered at start-up while the token's session still waits for a person, so
         # the agent app sees its tools at once; using one asks for the approval as usual.
@@ -711,7 +715,35 @@ class Hub:
             name, action, plan, r["nonce"], r["digest"], r.get("match"),
             self.clock() + float(r.get("expires_in") or 3600), int(r.get("check_after") or 30)))
         self.log(f"{name}: {action} waiting for approval (request {r['request_id']})")
+        if r.get("agent_app") and self.ask_here is not None:
+            answered = self._ask_here(r["request_id"], risk)
+            if answered is not None:
+                return answered
         return self._waiting(r["request_id"])
+
+    def _ask_here(self, rid: str, risk: str) -> Result | None:
+        """Ask the person in the agent app (agent_app channel). Their answer is recorded on the server like a
+        button press, and the request then finishes as usual (first answer wins, so a phone answer that came
+        first stands). None: not answered here; the request waits for the other channels."""
+        p = self.pending[rid]
+        try:
+            answer = self.ask_here(agent_app_message(p, risk))   # type: ignore[misc]
+        except Exception as e:  # noqa: BLE001 - asking here only helps; the other channels still work
+            self.log(f"{p.tool}: couldn't ask in the agent app ({type(e).__name__})")
+            return None
+        if answer not in ("approve", "deny"):
+            self.log(f"{p.tool}: {p.action} not answered in the agent app; waiting for the other channels")
+            return None
+        try:
+            got = self.client.decide_action_here(rid, p.nonce, p.digest, answer == "approve")
+        except (ApprovalPending, TokenRejected):
+            raise
+        except SecurityWardenError as e:     # ApprovalError included: the server didn't take the answer
+            self.log(f"{p.tool}: the answer in the agent app wasn't recorded ({_short(e)})")
+            return None
+        self.log(f"{p.tool}: {p.action} {got} in the agent app" if got != "taken"
+                 else f"{p.tool}: {p.action} was already answered elsewhere")
+        return self._check(rid)
 
     # -- client updates (securitywarden.client.update) ----------------------------------
 
@@ -973,6 +1005,21 @@ class Hub:
 # ---------------------------------------------------------------------------
 # helpers
 # ---------------------------------------------------------------------------
+
+def agent_app_message(p: "_Pending", risk: str) -> str:
+    """The question shown in the agent app: the same summary a phone shows, the match code and the risk. The
+    summary may hold outside text (an email subject); the person reads it, the AI doesn't get it back."""
+    s = p.plan.summary.as_dict()
+    lines = [f"aiSecurityWarden: approve this action? {s['title']}"]
+    lines += [f"- {k}: {v}" for k, v in s["fields"]]
+    if s.get("count", 1) > 1:
+        lines.append(f"- Items: {s['count']}")
+    if s.get("preview"):
+        lines += ["", s["preview"]]
+    lines += ["", f"{p.action}, {risk} risk" + (f", match code {p.match}" if p.match else "")
+              + ". You were also asked on your other aiSecurityWarden channels; the first answer counts."]
+    return "\n".join(lines)
+
 
 def render(out: Any) -> str:
     """A tool's result as text for the AI. Untrusted parts are fenced with an unguessable boundary."""

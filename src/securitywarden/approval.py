@@ -22,6 +22,13 @@ from typing import Any, Mapping
 MODES = ("session", "every_fetch")
 CHANNELS = ("admin_ui", "push:ntfy", "push:telegram", "push:discord")
 PUSH_CHANNELS = tuple(c for c in CHANNELS if c.startswith("push:"))
+# "agent_app": the person answers in the agent's own app (its terminal or chat), asked by sw-mcp through MCP
+# elicitation. Action policies only (a secret fetch has no agent app to ask in), never on its own, and only for
+# actions up to agent_app_max_risk ("low" or "medium"; high-risk ones always go to the other channels). It stops
+# the AI and prompt injection (the model can't answer the prompt), not someone who controls the agent's machine.
+AGENT_APP = "agent_app"
+ACTION_CHANNELS = CHANNELS + (AGENT_APP,)
+AGENT_APP_RISKS = ("low", "medium")
 
 MAX_SESSION_TTL = 7 * 86400  # hard ceiling; servers may lower it (SW_MAX_SESSION_TTL)
 NO_LIMIT_FIELDS = ("timeout", "max_per_hour")   # null = no limit
@@ -179,7 +186,7 @@ def normalize_action_policy(value: Mapping[str, Any] | None) -> dict[str, Any] |
         return None
     if not isinstance(value, Mapping):
         raise ValueError("action policy must be an object")
-    unknown = set(value) - set(ACTION_DEFAULTS)
+    unknown = set(value) - set(ACTION_DEFAULTS) - {"agent_app_max_risk"}
     if unknown:
         raise ValueError(f"unknown action policy field(s): {', '.join(sorted(unknown))}")
     out = {**ACTION_DEFAULTS, **value}
@@ -189,11 +196,22 @@ def normalize_action_policy(value: Mapping[str, Any] | None) -> dict[str, Any] |
         raise ValueError("at least one approval channel is required")
     seen: list[str] = []
     for ch in channels:
-        if ch not in CHANNELS:
-            raise ValueError(f"unknown approval channel {ch!r} (use: {', '.join(CHANNELS)})")
+        if ch not in ACTION_CHANNELS:
+            raise ValueError(f"unknown approval channel {ch!r} (use: {', '.join(ACTION_CHANNELS)})")
         if ch not in seen:
             seen.append(ch)
     out["channels"] = seen
+    if AGENT_APP in seen:
+        if len(seen) == 1:
+            raise ValueError("agent_app needs another channel too: high-risk actions, and prompts nobody answers in "
+                             "the agent app, go there")
+        ceiling = out.get("agent_app_max_risk", "medium")
+        if ceiling not in AGENT_APP_RISKS:
+            raise ValueError(f"agent_app_max_risk must be one of: {', '.join(AGENT_APP_RISKS)} (high-risk actions "
+                             "are never answered in the agent app)")
+        out["agent_app_max_risk"] = ceiling
+    elif "agent_app_max_risk" in out:
+        raise ValueError("agent_app_max_risk only applies with the agent_app channel")
 
     _check_numbers(out, ACTION_RANGES)
 
@@ -304,6 +322,18 @@ def window_key(action: str, rule: Mapping[str, Any] | None) -> str:
         import hashlib
         return f"{action}#{hashlib.sha256(rule['where_enc'].encode()).hexdigest()[:16]}"
     return action
+
+
+def agent_app_allows(policy: Mapping[str, Any] | None, action: str, risk: str) -> bool:
+    """May a person answer this action request in the agent's own app? Only if the token's action policy lists
+    agent_app, the action's risk is within its ceiling, and the action isn't one the agent's machine must never
+    settle itself: a proxy's tool list (always_asks) or aiSecurityWarden's own actions (updates, setup)."""
+    p = effective_action_policy(policy)
+    if AGENT_APP not in p["channels"] or risk not in AGENT_APP_RISKS:
+        return False
+    if always_asks(action) or action.startswith("securitywarden."):
+        return False
+    return RISKS.index(risk) <= RISKS.index(p.get("agent_app_max_risk", "medium"))
 
 
 def always_asks(action: str) -> bool:

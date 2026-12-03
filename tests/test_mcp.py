@@ -463,3 +463,185 @@ def test_no_waiting_request_means_no_checks():
     srv.initialized = True
     srv.watch_once(io.BytesIO())                                 # nothing asked yet (or it was denied): no new request
     assert calls == []
+
+
+# -- the agent_app channel: the person answers in the agent app (MCP elicitation) ---------------------
+
+class HereServer(FakeServer):
+    """Like FakeServer, but its "here" rule lets the agent app answer (the 202's agent_app flag)."""
+
+    def __init__(self, rules=None, refuse=False):
+        super().__init__(rules)
+        self.refuse = refuse
+        self.answers = []
+
+    def request_action(self, action, args, summary, risk="high"):
+        here = self.rules.get(action) == "here"
+        r = super().request_action(action, args, summary, risk)
+        r["agent_app"] = here
+        return r
+
+    def decide_action_here(self, rid, nonce, digest, approve):
+        r = self.requests[rid]
+        assert (r["nonce"], r["digest"]) == (nonce, digest)
+        self.answers.append((rid, approve))
+        if self.refuse:
+            raise ApprovalError("agent_app_not_allowed")
+        if r["state"] != "pending":
+            return "taken"
+        self.decide(rid, approve)
+        return "approved" if approve else "denied"
+
+
+def _here_hub(answer, **kw):
+    server = HereServer({"notes.read.note": "allow", "notes.delete": "here"}, **kw)
+    h = Hub(server, [Notes], log=lambda m: None)
+    asked = []
+
+    def ask(message):
+        asked.append(message)
+        return answer(server) if callable(answer) else answer
+
+    h.ask_here = ask
+    return h, server, asked
+
+
+def test_an_answer_in_the_agent_app_runs_the_action_at_once():
+    h, server, asked = _here_hub("approve")
+    res = h.call("notes_delete", {"ids": ["n1"]})
+    assert not res.is_error and json.loads(res.text) == {"deleted": ["n1"]}
+    assert _notes(h).deleted == ["n1"] and server.answers == [("req1", True)]
+    msg = asked[0]
+    assert "Delete notes" in msg and "match code 42" in msg and "notes.delete, high risk" in msg
+    assert "first answer counts" in msg
+
+
+def test_a_deny_in_the_agent_app_stops_the_action():
+    h, server, _ = _here_hub("deny")
+    res = h.call("notes_delete", {"ids": ["n1"]})
+    assert res.is_error and _notes(h).deleted == [] and server.answers == [("req1", False)]
+
+
+@pytest.mark.parametrize("answer", [None, "maybe"])
+def test_no_answer_in_the_agent_app_leaves_it_to_the_other_channels(answer):
+    h, server, _ = _here_hub(answer)
+    res = h.call("notes_delete", {"ids": ["n1"]})
+    assert res.data["status"] == "waiting_for_approval" and server.answers == []
+    server.decide("req1", True)                      # the phone answers later
+    assert json.loads(h.call("check_approval", {"request_id": "req1"}).text) == {"deleted": ["n1"]}
+
+
+def test_only_requests_the_server_flags_are_asked_in_the_agent_app():
+    h, server, asked = _here_hub("approve")
+    server.rules["notes.delete"] = "ask"             # the policy doesn't list agent_app (or the risk is over it)
+    res = h.call("notes_delete", {"ids": ["n1"]})
+    assert res.data["status"] == "waiting_for_approval" and asked == []
+
+
+def test_a_phone_answer_that_came_first_wins():
+    def phone_first(server):
+        server.decide("req1", False)                 # denied on the phone while the question was open
+        return "approve"
+    h, server, _ = _here_hub(phone_first)
+    res = h.call("notes_delete", {"ids": ["n1"]})
+    assert res.is_error and _notes(h).deleted == []
+
+
+def test_an_answer_the_server_refuses_keeps_the_request_waiting():
+    h, server, _ = _here_hub("approve", refuse=True)
+    res = h.call("notes_delete", {"ids": ["n1"]})
+    assert res.data["status"] == "waiting_for_approval" and _notes(h).deleted == []
+
+
+class _Host:
+    """An agent app on the other end of sw-mcp's stdio: writes requests, reads replies, answers questions."""
+
+    def __init__(self, hub):
+        import os
+        import threading
+        self.srv = StdioServer(hub)
+        r_in, self._w_in = os.pipe()
+        self._r_out, w_out = os.pipe()
+        self._in = os.fdopen(self._w_in, "wb", buffering=0)
+        self._out = os.fdopen(self._r_out, "rb")
+        stdin, stdout = os.fdopen(r_in, "rb"), os.fdopen(w_out, "wb")
+        self.t = threading.Thread(target=self.srv.serve, args=(stdin, stdout), daemon=True)
+        self.t.start()
+
+    def send(self, msg):
+        self._in.write(json.dumps(msg).encode() + b"\n")
+
+    def read(self):
+        return json.loads(self._out.readline())
+
+    def close(self):
+        self._in.close()
+        self.t.join(5)
+
+
+def _init(host, caps):
+    host.send({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+               "params": {"protocolVersion": "2025-06-18", "capabilities": caps, "clientInfo": {"name": "hermes"}}})
+    assert host.read()["id"] == 1
+    host.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+
+@pytest.mark.parametrize("caps", [{"elicitation": {}}, {"elicitation": {"form": {}}}])
+def test_sw_mcp_asks_the_agent_app_mid_call(caps):
+    server = HereServer({"notes.delete": "here"})
+    h = Hub(server, [Notes], log=lambda m: None)
+    host = _Host(h)
+    try:
+        _init(host, caps)
+        assert h.ask_here is not None
+        host.send({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                   "params": {"name": "notes_delete", "arguments": {"ids": ["n1"]}}})
+        q = host.read()
+        assert q["method"] == "elicitation/create" and "Delete notes" in q["params"]["message"]
+        assert q["params"]["requestedSchema"]["properties"]["decision"]["enum"] == ["allow_once", "deny"]
+        host.send({"jsonrpc": "2.0", "id": 3, "method": "ping"})                  # answered while waiting
+        assert host.read() == {"jsonrpc": "2.0", "id": 3, "result": {}}
+        host.send({"jsonrpc": "2.0", "id": 4, "method": "tools/list"})            # kept for afterwards
+        host.send({"jsonrpc": "2.0", "id": q["id"], "result": {"action": "accept", "content": {"decision": "allow_once"}}})
+        done = host.read()
+        assert done["id"] == 2 and json.loads(done["result"]["content"][0]["text"]) == {"deleted": ["n1"]}
+        assert host.read()["id"] == 4
+    finally:
+        host.close()
+
+
+@pytest.mark.parametrize("reply", [{"action": "decline"}, {"action": "cancel"},
+                                   {"action": "accept", "content": {"decision": "something else"}}, "cancelled"])
+def test_sw_mcp_leaves_it_to_the_other_channels_without_a_clear_answer(reply):
+    server = HereServer({"notes.delete": "here"})
+    h = Hub(server, [Notes], log=lambda m: None)
+    host = _Host(h)
+    try:
+        _init(host, {"elicitation": {}})
+        host.send({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                   "params": {"name": "notes_delete", "arguments": {"ids": ["n1"]}}})
+        q = host.read()
+        if reply == "cancelled":           # the agent app stopped waiting for the tool call
+            host.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 2}})
+        else:
+            host.send({"jsonrpc": "2.0", "id": q["id"], "result": reply})
+        done = host.read()
+        assert done["result"]["structuredContent"]["status"] == "waiting_for_approval"
+        assert server.answers == [] and _notes(h).deleted == []
+    finally:
+        host.close()
+
+
+@pytest.mark.parametrize("caps", [{}, {"elicitation": {"url": {}}}, {"sampling": {}}])
+def test_agent_apps_that_cant_ask_are_never_asked(caps):
+    server = HereServer({"notes.delete": "here"})
+    h = Hub(server, [Notes], log=lambda m: None)
+    host = _Host(h)
+    try:
+        _init(host, caps)
+        assert h.ask_here is None
+        host.send({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                   "params": {"name": "notes_delete", "arguments": {"ids": ["n1"]}}})
+        assert host.read()["result"]["structuredContent"]["status"] == "waiting_for_approval"
+    finally:
+        host.close()

@@ -7,9 +7,12 @@ to stderr.
 
 from __future__ import annotations
 
+import collections
 import json
+import queue
 import sys
 import threading
+import time
 from typing import IO, Any
 
 from .. import __version__
@@ -18,6 +21,12 @@ from .mailfiles import outbox
 
 PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 MAX_LINE = 4 * 1024 * 1024
+ASK_TIMEOUT = 240.0     # how long a question in the agent app may hold a tool call (Hermes ends a call at 300 s)
+
+# The question for the agent_app channel (MCP elicitation, form mode). "allow_once" is the value agent apps
+# that can only say yes or no fill in (Hermes); apps that show the form offer both choices.
+ASK_SCHEMA = {"type": "object", "required": ["decision"], "properties": {"decision": {
+    "type": "string", "title": "Your answer", "enum": ["allow_once", "deny"], "enumNames": ["Approve", "Deny"]}}}
 
 PARSE_ERROR, INVALID_REQUEST, METHOD_NOT_FOUND, INVALID_PARAMS, INTERNAL_ERROR = -32700, -32600, -32601, -32602, -32603
 
@@ -51,6 +60,14 @@ class StdioServer:
         self.name = name
         self.initialized = False
         self._lock = threading.Lock()       # one message at a time, from the agent or the watcher
+        # While serving: lines from the agent app (read by their own thread, so a question asked mid-call can
+        # wait for its answer), messages put aside while waiting, and where answers go.
+        self._lines: queue.Queue[bytes | None] | None = None
+        self._backlog: collections.deque[bytes] = collections.deque()
+        self._stdout: IO[bytes] | None = None
+        self._asked = 0
+        self._call_id: Any = None           # the tools/call being handled (an agent's cancel ends a question)
+        self.elicitation = False            # the agent app said it can ask its user questions
 
     def _notify_if_changed(self, stdout: IO[bytes]) -> None:
         if self.initialized and self.hub.tools_changed:      # a connector was turned on, off or updated
@@ -73,11 +90,9 @@ class StdioServer:
             except Exception as e:  # noqa: BLE001 - the watcher only helps; the agent's requests still work
                 print(f"sw-mcp: approval check failed: {type(e).__name__}", file=sys.stderr, flush=True)
 
-    def serve(self, stdin: IO[bytes] | None = None, stdout: IO[bytes] | None = None) -> None:
-        stdin = stdin or sys.stdin.buffer
-        stdout = stdout or sys.stdout.buffer
-        stop = threading.Event()
-        threading.Thread(target=self._watch, args=(stdout, stop), name="sw-mcp-watch", daemon=True).start()
+    def _read(self, stdin: IO[bytes], stdout: IO[bytes]) -> None:
+        """Read the agent app's messages into the queue (None at the end)."""
+        assert self._lines is not None
         try:
             while True:
                 line = stdin.readline(MAX_LINE + 1)
@@ -88,8 +103,23 @@ class StdioServer:
                     while line and not line.endswith(b"\n"):     # skip the rest of it
                         line = stdin.readline(MAX_LINE)
                     continue
-                if not line.strip():
-                    continue
+                if line.strip():
+                    self._lines.put(line)
+        finally:
+            self._lines.put(None)
+
+    def serve(self, stdin: IO[bytes] | None = None, stdout: IO[bytes] | None = None) -> None:
+        stdin = stdin or sys.stdin.buffer
+        stdout = stdout or sys.stdout.buffer
+        self._stdout, self._lines = stdout, queue.Queue()
+        stop = threading.Event()
+        threading.Thread(target=self._watch, args=(stdout, stop), name="sw-mcp-watch", daemon=True).start()
+        threading.Thread(target=self._read, args=(stdin, stdout), name="sw-mcp-read", daemon=True).start()
+        try:
+            while True:
+                line = self._backlog.popleft() if self._backlog else self._lines.get()
+                if line is None:
+                    break
                 with self._lock:
                     reply = self.handle_line(line)
                     if reply is not None:
@@ -99,6 +129,49 @@ class StdioServer:
             stop.set()
             with self._lock:
                 self.hub.close()
+
+    # -- asking the agent app's user (agent_app approval channel) --------------------------
+
+    def ask_user(self, message: str, timeout: float = ASK_TIMEOUT) -> str | None:
+        """Ask the person through the agent app (MCP elicitation/create, form mode) while a tool call waits.
+        "approve" or "deny" when they chose; None when the app declined, cancelled, timed out or the agent
+        cancelled the call: the request then waits for the other channels. Called with the lock held, from the
+        message loop; other messages that arrive meanwhile are answered (ping) or kept for afterwards."""
+        if self._lines is None or self._stdout is None:
+            return None
+        self._asked += 1
+        qid = f"sw-ask-{self._asked}"
+        self._send(self._stdout, {"jsonrpc": "2.0", "id": qid, "method": "elicitation/create",
+                                  "params": {"message": message, "requestedSchema": ASK_SCHEMA}})
+        deadline = time.monotonic() + timeout
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return None
+            try:
+                line = self._lines.get(timeout=left)
+            except queue.Empty:
+                return None
+            if line is None:                      # the agent app went away
+                self._lines.put(None)
+                return None
+            try:
+                msg = json.loads(line.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self._backlog.append(line)
+                continue
+            if not isinstance(msg, dict):
+                self._backlog.append(line)
+                continue
+            if msg.get("id") == qid and "method" not in msg:
+                return _answer(msg)
+            if msg.get("method") == "ping" and "id" in msg:
+                self._send(self._stdout, _result(msg["id"], {}))
+            elif msg.get("method") == "notifications/cancelled" and \
+                    (msg.get("params") or {}).get("requestId") == self._call_id:
+                return None                       # the agent stopped waiting for this tool call
+            else:
+                self._backlog.append(line)
 
     @staticmethod
     def _send(stdout: IO[bytes], msg: dict[str, Any]) -> None:
@@ -124,6 +197,11 @@ class StdioServer:
         try:
             if method == "initialize":
                 asked = params.get("protocolVersion")
+                caps = params.get("capabilities")
+                el = caps.get("elicitation") if isinstance(caps, dict) else None
+                # form mode: {} (2025-06-18) or {"form": {...}} (later versions); url-only apps can't answer
+                self.elicitation = isinstance(el, dict) and (not el or "form" in el)
+                self.hub.ask_here = self.ask_user if self.elicitation and self._lines is not None else None
                 return _result(mid, {
                     "protocolVersion": asked if asked in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0],
                     "capabilities": {"tools": {"listChanged": True}},
@@ -138,10 +216,13 @@ class StdioServer:
                 name, args = params.get("name"), params.get("arguments")
                 if not isinstance(name, str) or (args is not None and not isinstance(args, dict)):
                     return _error(mid, INVALID_PARAMS, "tools/call needs a name and an arguments object")
+                self._call_id = mid
                 try:
                     res = self.hub.call(name, args)
                 except KeyError:
                     return _error(mid, INVALID_PARAMS, f"unknown tool: {name}")
+                finally:
+                    self._call_id = None
                 body: dict[str, Any] = {"content": [{"type": "text", "text": res.text}], "isError": res.is_error}
                 if res.data:
                     body["structuredContent"] = res.data
@@ -150,6 +231,18 @@ class StdioServer:
         except Exception as e:  # noqa: BLE001 - one bad request must not stop the server
             print(f"sw-mcp: {method} failed: {type(e).__name__}", file=sys.stderr, flush=True)
             return _error(mid, INTERNAL_ERROR, "internal error")
+
+
+def _answer(msg: dict[str, Any]) -> str | None:
+    """The person's choice in an elicitation result: only an explicit accept with one of our two values counts.
+    A decline or cancel isn't a "no" here (an agent app with nobody at it declines at once): the request then
+    waits for the other channels, where a person can still deny it."""
+    res = msg.get("result")
+    if not isinstance(res, dict) or res.get("action") != "accept":
+        return None
+    content = res.get("content")
+    choice = content.get("decision") if isinstance(content, dict) else None
+    return {"allow_once": "approve", "deny": "deny"}.get(choice) if isinstance(choice, str) else None
 
 
 def _result(mid: Any, result: dict[str, Any]) -> dict[str, Any]:

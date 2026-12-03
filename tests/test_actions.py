@@ -200,3 +200,68 @@ def test_where_needs_hashes_and_sealed_text():
                                             "where_enc": "v1." + "A" * 40}]})
     with pytest.raises(ValueError, match="encrypted"):
         normalize_action_policy({"rules": [{"match": "x.y", "mode": "allow", "where": good}]})
+
+
+# -- the agent-app channel (answered in the agent's own terminal or chat) ----------------------
+
+def test_agent_app_policy_vectors():
+    a = V["agent_app"]
+    assert normalize_action_policy(a["input"]) == a["output"]
+    assert a["default_ceiling"]["agent_app_max_risk"] == "medium"
+    for d in a["allows"]:
+        pol = a["output"] if d["policy"] == "low" else a["default_ceiling"]
+        assert approval.agent_app_allows(pol, d["action"], d["risk"]) is d["allowed"], d
+    for bad in a["bad_policies"]:
+        with pytest.raises(ValueError):
+            normalize_action_policy(bad)
+
+
+def test_agent_app_is_never_for_high_risk_or_the_machines_own_actions():
+    pol = normalize_action_policy({"channels": ["admin_ui", "agent_app"], "agent_app_max_risk": "medium"})
+    assert approval.agent_app_allows(pol, "gmail.send", "medium")
+    assert not approval.agent_app_allows(pol, "gmail.send", "high")
+    assert not approval.agent_app_allows(pol, "github.tools.approve", "low")      # checks the rules themselves
+    assert not approval.agent_app_allows(pol, "securitywarden.update", "low")    # the machine's own software
+    assert not approval.agent_app_allows(pol, "gmail.send", "extreme")
+    assert not approval.agent_app_allows(None, "gmail.send", "low")              # default policy: website only
+    assert not approval.agent_app_allows(normalize_action_policy({"channels": ["admin_ui"]}), "gmail.send", "low")
+
+
+def test_agent_app_is_for_action_policies_only():
+    with pytest.raises(ValueError):          # a secret fetch has no agent app to ask in
+        approval.normalize_policy({"mode": "session", "channels": ["admin_ui", "agent_app"]})
+    with pytest.raises(ValueError):          # never on its own: unanswered prompts need somewhere to go
+        normalize_action_policy({"channels": ["agent_app"]})
+    assert "agent_app" in describe_actions(normalize_action_policy({"channels": ["admin_ui", "agent_app"]}))
+
+
+def test_decide_action_here_api():
+    """POST /v1/actions/{id}/decision: recorded, already settled elsewhere (409) or not allowed here (403)."""
+    import time
+
+    import httpx
+    from securitywarden.client.api import ApprovalError, SecurityWardenClient
+
+    seen, reply = [], {"r": (200, {"status": "approved"})}
+
+    def handle(req):
+        seen.append((req.url.path, json.loads(req.content)))
+        code, body = reply["r"]
+        return httpx.Response(code, json=body)
+
+    c = SecurityWardenClient("https://sw.example", crypto.new_credential(crypto.KIND_MACHINE),
+                             http=httpx.Client(transport=httpx.MockTransport(handle)))
+    c._token, c._token_exp = "t", time.monotonic() + 600
+    assert c.decide_action_here("r1", "n", "d", True) == "approved"
+    assert seen[-1] == ("/v1/actions/r1/decision", {"nonce": "n", "digest": "d", "decision": "approve"})
+    reply["r"] = (200, {"status": "denied"})
+    assert c.decide_action_here("r1", "n", "d", False) == "denied"
+    assert seen[-1][1]["decision"] == "deny"
+    reply["r"] = (409, {"detail": "already decided"})
+    assert c.decide_action_here("r1", "n", "d", True) == "taken"
+    for detail, want in (("agent_app_not_allowed", "agent_app_not_allowed"), ("action_mismatch", "action_mismatch"),
+                         ("weird", "agent_app_not_allowed")):
+        reply["r"] = (403, {"detail": detail})
+        with pytest.raises(ApprovalError) as e:
+            c.decide_action_here("r1", "n", "d", True)
+        assert e.value.reason == want
