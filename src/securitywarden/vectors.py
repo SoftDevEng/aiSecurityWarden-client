@@ -372,6 +372,27 @@ def build() -> dict[str, Any]:
             continue
         raise AssertionError(f"accepted {b}")
     v["actions"]["bad_policies"] = bad_policies
+    # the agent-app channel: answered in the agent's own app, up to a risk ceiling, never on its own
+    ap = {"channels": ["agent_app", "push:telegram"], "agent_app_max_risk": "low"}
+    apn = approval.normalize_action_policy(ap)
+    v["actions"]["agent_app"] = {
+        "input": ap, "output": apn,
+        "default_ceiling": approval.normalize_action_policy({"channels": ["admin_ui", "agent_app"]}),
+        "allows": [{"action": act, "risk": risk, "policy": which, "allowed": approval.agent_app_allows(
+                    apn if which == "low" else approval.normalize_action_policy({"channels": ["admin_ui", "agent_app"]}),
+                    act, risk)}
+                   for which in ("low", "medium")
+                   for act, risk in (("gmail.send", "low"), ("gmail.send", "medium"), ("gmail.send", "high"),
+                                     ("github.tools.approve", "low"), ("securitywarden.update", "low"))],
+        "bad_policies": [{"channels": ["agent_app"]}, {"channels": ["admin_ui", "agent_app"], "agent_app_max_risk": "high"},
+                         {"channels": ["admin_ui"], "agent_app_max_risk": "low"}],
+    }
+    for b in v["actions"]["agent_app"]["bad_policies"]:
+        try:
+            approval.normalize_action_policy(b)
+        except ValueError:
+            continue
+        raise AssertionError(f"accepted {b}")
     nl = {"timeout": None, "max_per_hour": None, "max_pending": 50}
     v["actions"]["no_limit"] = {"input": nl, "output": approval.normalize_action_policy(nl)}
 

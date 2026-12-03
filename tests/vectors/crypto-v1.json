@@ -1232,6 +1232,119 @@
     "timeout": "none"
    }
   ],
+  "agent_app": {
+   "input": {
+    "channels": [
+     "agent_app",
+     "push:telegram"
+    ],
+    "agent_app_max_risk": "low"
+   },
+   "output": {
+    "channels": [
+     "agent_app",
+     "push:telegram"
+    ],
+    "timeout": 3600,
+    "max_pending": 5,
+    "max_per_hour": 60,
+    "rules": [],
+    "agent_app_max_risk": "low"
+   },
+   "default_ceiling": {
+    "channels": [
+     "admin_ui",
+     "agent_app"
+    ],
+    "timeout": 3600,
+    "max_pending": 5,
+    "max_per_hour": 60,
+    "rules": [],
+    "agent_app_max_risk": "medium"
+   },
+   "allows": [
+    {
+     "action": "gmail.send",
+     "risk": "low",
+     "policy": "low",
+     "allowed": true
+    },
+    {
+     "action": "gmail.send",
+     "risk": "medium",
+     "policy": "low",
+     "allowed": false
+    },
+    {
+     "action": "gmail.send",
+     "risk": "high",
+     "policy": "low",
+     "allowed": false
+    },
+    {
+     "action": "github.tools.approve",
+     "risk": "low",
+     "policy": "low",
+     "allowed": false
+    },
+    {
+     "action": "securitywarden.update",
+     "risk": "low",
+     "policy": "low",
+     "allowed": false
+    },
+    {
+     "action": "gmail.send",
+     "risk": "low",
+     "policy": "medium",
+     "allowed": true
+    },
+    {
+     "action": "gmail.send",
+     "risk": "medium",
+     "policy": "medium",
+     "allowed": true
+    },
+    {
+     "action": "gmail.send",
+     "risk": "high",
+     "policy": "medium",
+     "allowed": false
+    },
+    {
+     "action": "github.tools.approve",
+     "risk": "low",
+     "policy": "medium",
+     "allowed": false
+    },
+    {
+     "action": "securitywarden.update",
+     "risk": "low",
+     "policy": "medium",
+     "allowed": false
+    }
+   ],
+   "bad_policies": [
+    {
+     "channels": [
+      "agent_app"
+     ]
+    },
+    {
+     "channels": [
+      "admin_ui",
+      "agent_app"
+     ],
+     "agent_app_max_risk": "high"
+    },
+    {
+     "channels": [
+      "admin_ui"
+     ],
+     "agent_app_max_risk": "low"
+    }
+   ]
+  },
   "no_limit": {
    "input": {
     "timeout": null,

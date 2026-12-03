@@ -232,7 +232,8 @@ class SecurityWardenClient:
         self._token_exp = time.monotonic() + max(0, int(data.get("expires_in", 60)) - 10)
 
     def _req(self, method: str, path: str, *, headers: dict[str, str] | None = None,
-             accept_403: bool = False, accept_404: bool = False, **kw: Any) -> httpx.Response:
+             accept_403: bool = False, accept_404: bool = False, accept_409: bool = False,
+             **kw: Any) -> httpx.Response:
         for attempt in (1, 2):
             if not self._token or time.monotonic() >= self._token_exp:
                 self._authenticate()
@@ -241,7 +242,8 @@ class SecurityWardenClient:
             if r.status_code == 401 and attempt == 1:
                 self._token = None
                 continue
-            if (accept_403 and r.status_code == 403) or (accept_404 and r.status_code == 404):
+            if (accept_403 and r.status_code == 403) or (accept_404 and r.status_code == 404) \
+                    or (accept_409 and r.status_code == 409):
                 return r
             if r.status_code >= 400:
                 raise SecurityWardenError(f"{method} {path} failed ({r.status_code}): {_detail(r)}")
@@ -411,7 +413,24 @@ class SecurityWardenClient:
         data = r.json()
         return {"status": data["status"], "request_id": rid, "nonce": nonce, "digest": digest,
                 "match": data.get("match"), "expires_in": data.get("expires_in"),
-                "check_after": data.get("check_after", 30)}
+                "check_after": data.get("check_after", 30), "agent_app": data.get("agent_app") is True}
+
+    def decide_action_here(self, request_id: str, nonce: str, digest: str, approve: bool) -> str:
+        """Record the answer a person gave in the agent's own app (its terminal or chat), for a request whose
+        token policy allows that (``agent_app`` was true when it was asked). Returns "approved" or "denied" as
+        recorded; "taken" when the request was already settled elsewhere (on the phone or the website; first
+        answer wins: call :meth:`check_action` to see how). Raises :class:`ApprovalError` when the server
+        doesn't allow answering it here (``agent_app_not_allowed``) or the request isn't this one."""
+        r = self._req("POST", f"/v1/actions/{request_id}/decision",
+                      json={"nonce": nonce, "digest": digest, "decision": "approve" if approve else "deny"},
+                      accept_403=True, accept_409=True)
+        if r.status_code == 409:
+            return "taken"
+        if r.status_code == 403:
+            reason = _detail(r)
+            raise ApprovalError(reason if reason.startswith(("approval_", "action_", "agent_app_"))
+                                else "agent_app_not_allowed")
+        return "approved" if approve else "denied"
 
     def check_action(self, request_id: str, nonce: str, digest: str) -> str:
         """"approved" (and used up: perform the action now, once) or "pending". Raises

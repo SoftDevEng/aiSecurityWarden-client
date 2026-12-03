@@ -162,6 +162,7 @@ server returns `428`. Prompts identify the project by name, never the secret nam
 | `admin_ui` | Signed in with the admin credential: `GET /v1/admin/approvals`, `POST /v1/admin/approvals/{id}/decision {decision}`. Used by `swadmin` (Approvals tab) and `swctl admin approvals`. Refused (`403`) when `admin_ui` is not in the token's policy. |
 | `push:ntfy` | One-time capability in the Approve/Deny buttons. |
 | `push:telegram` | One-time capability in the inline buttons, accepted only from the configured chat (and `allowed_user_ids`, required for groups). |
+| `agent_app` | Action requests only: the agent's own app asks its user (see "Answering in the agent app"). Authenticated by the machine token itself, so it is a weaker channel by design. |
 
 A **capability** is 128 random bits, one per request and channel. The server stores only
 its SHA-256, so a database copy cannot decide anything. It decides only while the request
@@ -391,6 +392,35 @@ Pending action requests use the same machinery as session and fetch approvals: m
 capabilities in the Telegram / ntfy buttons (per project approval setup), the Approvals pages, the
 prompts that update to "Approved in Telegram.", per-owner tenancy and the activity log (action name,
 risk, decision and channel; the summary only when the project allows plaintext summaries).
+
+### Answering in the agent app (`agent_app`)
+
+An opt-in channel for action requests: the person answers in the agent's own app, in its terminal or in the chat
+where they talk to the bot, instead of (or before) the phone. sw-mcp asks through MCP **elicitation** (form mode,
+`elicitation/create`), which the agent app shows to its user, not to the model.
+
+- **Policy:** the token's action policy lists `"agent_app"` in `channels`, never on its own (high-risk actions and
+  prompts nobody answers there go to the other channels), with `"agent_app_max_risk": "low" | "medium"` (default
+  `"medium"`). Session and fetch policies can't use it: a secret fetch has no agent app to ask in.
+- **Which requests:** `agent_app_allows(policy, action, risk)`: the channel is listed, the risk is within the
+  ceiling (never `high`), and the action is not one the agent's machine must never settle itself: a proxy's tool
+  list (`*.tools.approve`) or aiSecurityWarden's own actions (`securitywarden.*`: updates, setup).
+- **Protocol:** for such a request the `202` of `POST /v1/actions` carries `"agent_app": true`; the other channels
+  are notified as usual. After the person answers in the agent app, the client sends
+  `POST /v1/actions/{id}/decision {"nonce", "digest", "decision": "approve" | "deny"}` (same token, address and
+  nonce as the request; the digest must match). The server re-checks `agent_app_allows` against the token's current
+  policy (`403 agent_app_not_allowed`), records the decision with channel `agent_app` and audits it; `409` if the
+  request was already settled (first answer wins: a phone answer that came first stands). The client then redeems
+  the request with `POST /v1/actions/{id}` as for any other channel.
+- **The client:** sw-mcp asks only when the agent app declared elicitation (form) support. The question carries the
+  summary, the action, its risk and the match code, and a form with one field, `decision`: `"allow_once"` (Approve)
+  or `"deny"`. Only an explicit `accept` with one of those values is an answer. A decline or cancel, a cancelled tool
+  call, or no answer within 240 s (agent apps end tool calls at about 300 s) leaves the request waiting for the other
+  channels, since an agent app with nobody at it declines at once (Hermes in a cron job). Comments ("deny with
+  comment") aren't taken in the agent app.
+- **What it protects against:** the AI itself and prompt injection (the model can't answer the question). Not
+  someone who controls the agent's machine: anything running as the agent's user holds the token and could answer.
+  That is why it is off by default, capped below high risk, and audited as its own channel.
 
 ### The agent's side
 
