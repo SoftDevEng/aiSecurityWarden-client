@@ -208,18 +208,23 @@ def test_agent_app_policy_vectors():
     a = V["agent_app"]
     assert normalize_action_policy(a["input"]) == a["output"]
     assert a["default_ceiling"]["agent_app_max_risk"] == "medium"
+    assert a["high_ceiling"]["agent_app_max_risk"] == "high"
     for d in a["allows"]:
-        pol = a["output"] if d["policy"] == "low" else a["default_ceiling"]
+        pol = {"low": a["output"], "medium": a["default_ceiling"], "high": a["high_ceiling"]}[d["policy"]]
         assert approval.agent_app_allows(pol, d["action"], d["risk"]) is d["allowed"], d
     for bad in a["bad_policies"]:
         with pytest.raises(ValueError):
             normalize_action_policy(bad)
 
 
-def test_agent_app_is_never_for_high_risk_or_the_machines_own_actions():
+def test_agent_app_follows_the_ceiling_but_never_takes_the_machines_own_actions():
     pol = normalize_action_policy({"channels": ["admin_ui", "agent_app"], "agent_app_max_risk": "medium"})
     assert approval.agent_app_allows(pol, "gmail.send", "medium")
     assert not approval.agent_app_allows(pol, "gmail.send", "high")
+    high = normalize_action_policy({"channels": ["admin_ui", "agent_app"], "agent_app_max_risk": "high"})
+    assert approval.agent_app_allows(high, "gmail.send", "high")          # the owner accepted that risk
+    for act in ("github.tools.approve", "securitywarden.update"):          # never, whatever the ceiling
+        assert not approval.agent_app_allows(high, act, "high") and not approval.agent_app_allows(high, act, "low")
     assert not approval.agent_app_allows(pol, "github.tools.approve", "low")      # checks the rules themselves
     assert not approval.agent_app_allows(pol, "securitywarden.update", "low")    # the machine's own software
     assert not approval.agent_app_allows(pol, "gmail.send", "extreme")

@@ -1262,6 +1262,17 @@
     "rules": [],
     "agent_app_max_risk": "medium"
    },
+   "high_ceiling": {
+    "channels": [
+     "admin_ui",
+     "agent_app"
+    ],
+    "timeout": 3600,
+    "max_pending": 5,
+    "max_per_hour": 60,
+    "rules": [],
+    "agent_app_max_risk": "high"
+   },
    "allows": [
     {
      "action": "gmail.send",
@@ -1322,6 +1333,36 @@
      "risk": "low",
      "policy": "medium",
      "allowed": false
+    },
+    {
+     "action": "gmail.send",
+     "risk": "low",
+     "policy": "high",
+     "allowed": true
+    },
+    {
+     "action": "gmail.send",
+     "risk": "medium",
+     "policy": "high",
+     "allowed": true
+    },
+    {
+     "action": "gmail.send",
+     "risk": "high",
+     "policy": "high",
+     "allowed": true
+    },
+    {
+     "action": "github.tools.approve",
+     "risk": "low",
+     "policy": "high",
+     "allowed": false
+    },
+    {
+     "action": "securitywarden.update",
+     "risk": "low",
+     "policy": "high",
+     "allowed": false
     }
    ],
    "bad_policies": [
@@ -1335,7 +1376,7 @@
       "admin_ui",
       "agent_app"
      ],
-     "agent_app_max_risk": "high"
+     "agent_app_max_risk": "extreme"
     },
     {
      "channels": [

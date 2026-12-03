@@ -399,11 +399,11 @@ An opt-in channel for action requests: the person answers in the agent's own app
 where they talk to the bot, instead of (or before) the phone. sw-mcp asks through MCP **elicitation** (form mode,
 `elicitation/create`), which the agent app shows to its user, not to the model.
 
-- **Policy:** the token's action policy lists `"agent_app"` in `channels`, never on its own (high-risk actions and
-  prompts nobody answers there go to the other channels), with `"agent_app_max_risk": "low" | "medium"` (default
-  `"medium"`). Session and fetch policies can't use it: a secret fetch has no agent app to ask in.
+- **Policy:** the token's action policy lists `"agent_app"` in `channels`, never on its own (actions over the ceiling
+  and prompts nobody answers there go to the other channels), with `"agent_app_max_risk": "low" | "medium" |
+  "high"` (default `"medium"`; `"high"` only when the owner chooses to accept that risk). Session and fetch policies can't use it: a secret fetch has no agent app to ask in.
 - **Which requests:** `agent_app_allows(policy, action, risk)`: the channel is listed, the risk is within the
-  ceiling (never `high`), and the action is not one the agent's machine must never settle itself: a proxy's tool
+  ceiling, and the action (whatever the ceiling) is not one the agent's machine must never settle itself: a proxy's tool
   list (`*.tools.approve`) or aiSecurityWarden's own actions (`securitywarden.*`: updates, setup).
 - **Protocol:** for such a request the `202` of `POST /v1/actions` carries `"agent_app": true`; the other channels
   are notified as usual. After the person answers in the agent app, the client sends
@@ -414,13 +414,15 @@ where they talk to the bot, instead of (or before) the phone. sw-mcp asks throug
   the request with `POST /v1/actions/{id}` as for any other channel.
 - **The client:** sw-mcp asks only when the agent app declared elicitation (form) support. The question carries the
   summary, the action, its risk and the match code, and a form with one field, `decision`: `"allow_once"` (Approve)
-  or `"deny"`. Only an explicit `accept` with one of those values is an answer. A decline or cancel, a cancelled tool
+  or `"deny"`. Only an explicit `accept` with one of those values is an answer (an app's own free-text "Other"
+  choice isn't). After an approval there, the tool result starts with a line saying the user approved it in the
+  agent app: the AI never sees the question, so it would otherwise conclude nothing needed approval. A decline or cancel, a cancelled tool
   call, or no answer within 240 s (agent apps end tool calls at about 300 s) leaves the request waiting for the other
   channels, since an agent app with nobody at it declines at once (Hermes in a cron job). Comments ("deny with
   comment") aren't taken in the agent app.
 - **What it protects against:** the AI itself and prompt injection (the model can't answer the question). Not
   someone who controls the agent's machine: anything running as the agent's user holds the token and could answer.
-  That is why it is off by default, capped below high risk, and audited as its own channel.
+  That is why it is off by default, capped (medium unless the owner raises it), and audited as its own channel.
 
 ### The agent's side
 

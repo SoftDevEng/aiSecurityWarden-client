@@ -509,17 +509,20 @@ def _here_hub(answer, **kw):
 def test_an_answer_in_the_agent_app_runs_the_action_at_once():
     h, server, asked = _here_hub("approve")
     res = h.call("notes_delete", {"ids": ["n1"]})
-    assert not res.is_error and json.loads(res.text) == {"deleted": ["n1"]}
+    note, _, body = res.text.partition("\n\n")
+    assert not res.is_error and json.loads(body) == {"deleted": ["n1"]}
+    assert note.startswith("The user approved this action in the agent app")   # the AI never saw the question
     assert _notes(h).deleted == ["n1"] and server.answers == [("req1", True)]
     msg = asked[0]
     assert "Delete notes" in msg and "match code 42" in msg and "notes.delete, high risk" in msg
-    assert "first answer counts" in msg
+    assert "first answer counts" in msg and "Anything else (or no answer) leaves it" in msg
 
 
 def test_a_deny_in_the_agent_app_stops_the_action():
     h, server, _ = _here_hub("deny")
     res = h.call("notes_delete", {"ids": ["n1"]})
     assert res.is_error and _notes(h).deleted == [] and server.answers == [("req1", False)]
+    assert "approved" not in res.text.lower()
 
 
 @pytest.mark.parametrize("answer", [None, "maybe"])
@@ -604,14 +607,16 @@ def test_sw_mcp_asks_the_agent_app_mid_call(caps):
         host.send({"jsonrpc": "2.0", "id": 4, "method": "tools/list"})            # kept for afterwards
         host.send({"jsonrpc": "2.0", "id": q["id"], "result": {"action": "accept", "content": {"decision": "allow_once"}}})
         done = host.read()
-        assert done["id"] == 2 and json.loads(done["result"]["content"][0]["text"]) == {"deleted": ["n1"]}
+        text = done["result"]["content"][0]["text"]
+        assert done["id"] == 2 and json.loads(text.partition("\n\n")[2]) == {"deleted": ["n1"]}
         assert host.read()["id"] == 4
     finally:
         host.close()
 
 
 @pytest.mark.parametrize("reply", [{"action": "decline"}, {"action": "cancel"},
-                                   {"action": "accept", "content": {"decision": "something else"}}, "cancelled"])
+                                   {"action": "accept", "content": {"decision": "something else"}},   # "Other"
+                                   "cancelled"])
 def test_sw_mcp_leaves_it_to_the_other_channels_without_a_clear_answer(reply):
     server = HereServer({"notes.delete": "here"})
     h = Hub(server, [Notes], log=lambda m: None)
