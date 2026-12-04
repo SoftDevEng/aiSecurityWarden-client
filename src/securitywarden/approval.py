@@ -24,11 +24,11 @@ CHANNELS = ("admin_ui", "push:ntfy", "push:telegram", "push:discord")
 PUSH_CHANNELS = tuple(c for c in CHANNELS if c.startswith("push:"))
 # "agent_app": the person answers in the agent's own app (its terminal or chat), asked by sw-mcp through MCP
 # elicitation. Action policies only (a secret fetch has no agent app to ask in), never on its own, and only for
-# actions up to agent_app_max_risk ("low" or "medium"; high-risk ones always go to the other channels). It stops
-# the AI and prompt injection (the model can't answer the prompt), not someone who controls the agent's machine.
+# actions up to agent_app_max_risk ("low", "medium" or, if the owner accepts that risk, "high"). It stops the AI
+# and prompt injection (the model can't answer the prompt), not someone who controls the agent's machine.
 AGENT_APP = "agent_app"
 ACTION_CHANNELS = CHANNELS + (AGENT_APP,)
-AGENT_APP_RISKS = ("low", "medium")
+AGENT_APP_RISKS = ("low", "medium", "high")
 
 MAX_SESSION_TTL = 7 * 86400  # hard ceiling; servers may lower it (SW_MAX_SESSION_TTL)
 NO_LIMIT_FIELDS = ("timeout", "max_per_hour")   # null = no limit
@@ -207,8 +207,7 @@ def normalize_action_policy(value: Mapping[str, Any] | None) -> dict[str, Any] |
                              "the agent app, go there")
         ceiling = out.get("agent_app_max_risk", "medium")
         if ceiling not in AGENT_APP_RISKS:
-            raise ValueError(f"agent_app_max_risk must be one of: {', '.join(AGENT_APP_RISKS)} (high-risk actions "
-                             "are never answered in the agent app)")
+            raise ValueError(f"agent_app_max_risk must be one of: {', '.join(AGENT_APP_RISKS)}")
         out["agent_app_max_risk"] = ceiling
     elif "agent_app_max_risk" in out:
         raise ValueError("agent_app_max_risk only applies with the agent_app channel")
@@ -326,8 +325,9 @@ def window_key(action: str, rule: Mapping[str, Any] | None) -> str:
 
 def agent_app_allows(policy: Mapping[str, Any] | None, action: str, risk: str) -> bool:
     """May a person answer this action request in the agent's own app? Only if the token's action policy lists
-    agent_app, the action's risk is within its ceiling, and the action isn't one the agent's machine must never
-    settle itself: a proxy's tool list (always_asks) or aiSecurityWarden's own actions (updates, setup)."""
+    agent_app, the action's risk is within its ceiling (high only when the owner chose it), and the action isn't
+    one the agent's machine must never settle itself: a proxy's tool list (always_asks) or aiSecurityWarden's own
+    actions (updates, setup), whatever the ceiling."""
     p = effective_action_policy(policy)
     if AGENT_APP not in p["channels"] or risk not in AGENT_APP_RISKS:
         return False

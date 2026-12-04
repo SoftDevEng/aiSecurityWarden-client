@@ -378,13 +378,17 @@ def build() -> dict[str, Any]:
     v["actions"]["agent_app"] = {
         "input": ap, "output": apn,
         "default_ceiling": approval.normalize_action_policy({"channels": ["admin_ui", "agent_app"]}),
+        "high_ceiling": approval.normalize_action_policy({"channels": ["admin_ui", "agent_app"],
+                                                          "agent_app_max_risk": "high"}),
         "allows": [{"action": act, "risk": risk, "policy": which, "allowed": approval.agent_app_allows(
-                    apn if which == "low" else approval.normalize_action_policy({"channels": ["admin_ui", "agent_app"]}),
+                    apn if which == "low" else approval.normalize_action_policy(
+                        {"channels": ["admin_ui", "agent_app"]} | ({"agent_app_max_risk": "high"}
+                                                                   if which == "high" else {})),
                     act, risk)}
-                   for which in ("low", "medium")
+                   for which in ("low", "medium", "high")
                    for act, risk in (("gmail.send", "low"), ("gmail.send", "medium"), ("gmail.send", "high"),
                                      ("github.tools.approve", "low"), ("securitywarden.update", "low"))],
-        "bad_policies": [{"channels": ["agent_app"]}, {"channels": ["admin_ui", "agent_app"], "agent_app_max_risk": "high"},
+        "bad_policies": [{"channels": ["agent_app"]}, {"channels": ["admin_ui", "agent_app"], "agent_app_max_risk": "extreme"},
                          {"channels": ["admin_ui"], "agent_app_max_risk": "low"}],
     }
     for b in v["actions"]["agent_app"]["bad_policies"]:

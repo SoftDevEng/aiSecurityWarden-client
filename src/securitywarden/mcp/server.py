@@ -24,7 +24,8 @@ MAX_LINE = 4 * 1024 * 1024
 ASK_TIMEOUT = 240.0     # how long a question in the agent app may hold a tool call (Hermes ends a call at 300 s)
 
 # The question for the agent_app channel (MCP elicitation, form mode). "allow_once" is the value agent apps
-# that can only say yes or no fill in (Hermes); apps that show the form offer both choices.
+# that can only say yes or no fill in (Hermes); apps that show the form offer both choices. Some add their own
+# free-text "Other" choice; any other value counts as no answer here.
 ASK_SCHEMA = {"type": "object", "required": ["decision"], "properties": {"decision": {
     "type": "string", "title": "Your answer", "enum": ["allow_once", "deny"], "enumNames": ["Approve", "Deny"]}}}
 

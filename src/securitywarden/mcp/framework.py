@@ -743,7 +743,13 @@ class Hub:
             return None
         self.log(f"{p.tool}: {p.action} {got} in the agent app" if got != "taken"
                  else f"{p.tool}: {p.action} was already answered elsewhere")
-        return self._check(rid)
+        res = self._check(rid)
+        if got == "approved" and not res.is_error:
+            # The AI never sees the question (only the person does), so say a person approved it: otherwise it
+            # concludes that nothing needed approval.
+            res = Result("The user approved this action in the agent app (aiSecurityWarden asked them there).\n\n"
+                         + res.text, res.is_error, res.data)
+        return res
 
     # -- client updates (securitywarden.client.update) ----------------------------------
 
@@ -1017,7 +1023,8 @@ def agent_app_message(p: "_Pending", risk: str) -> str:
     if s.get("preview"):
         lines += ["", s["preview"]]
     lines += ["", f"{p.action}, {risk} risk" + (f", match code {p.match}" if p.match else "")
-              + ". You were also asked on your other aiSecurityWarden channels; the first answer counts."]
+              + ". You were also asked on your other aiSecurityWarden channels; the first answer counts.",
+              "Choose Approve or Deny. Anything else (or no answer) leaves it to your other channels."]
     return "\n".join(lines)
 
 
