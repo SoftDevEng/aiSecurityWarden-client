@@ -15,9 +15,10 @@ comment if you like). The agent never gets the root password and can't read the 
 `sudo` runs `sw-sudo` as root (one sudoers line, written by `sw-sudo install`; the agent has no other sudo rights).
 `sw-sudo` then:
 
-1. checks the caller is the configured agent user (`SUDO_UID`, set by sudo);
+1. checks the caller is one of the configured agent users (`SUDO_UID`, set by sudo);
 2. checks the command against its guards (below) and refuses before anything is asked if it fails one;
-3. asks aiSecurityWarden with **its own machine token** (`/etc/securitywarden/sw-sudo.token`, root only) for the
+3. asks aiSecurityWarden with **that agent user's sw-sudo token** (`/etc/securitywarden/sw-sudo.<user>.token`,
+   root only) for the
    action `system.run`, with a digest of exactly what will run: the arguments, the resolved program path and the
    program file's identity (device, inode, size, modification time), the machine and the user;
 4. waits for the decision under the token's **action rules** (allow / time window / ask every time / deny);
@@ -37,8 +38,9 @@ Refused before anything is asked:
   link of a shell. Approving one would hand over root.
 - **User, group and sudo management**: `visudo`, `passwd`, `useradd`, `usermod`, `gpasswd`, `adduser` ... Do these
   yourself on the machine.
-- **Files the agent can change**: the program, or any argument that names an existing file, if the agent's user
-  could change it or any folder above it (including anything under `/tmp`). Approving `/home/hermes/fix.sh` would
+- **Files an agent can change**: the program, or any argument that names an existing file, if the calling agent's
+  user, or any other agent user set up for sw-sudo, could change it or any folder above it (including anything
+  under `/tmp`). Approving `/home/hermes/fix.sh` would
   approve whatever the file says when it runs.
 - **Options that run commands**: `apt -o`, `apt-get --option`, `find -exec`, `tar --to-command`, `rsync -e`,
   `zip -T`, `systemctl edit`, `sed -i`, `mount -o` ...
@@ -80,6 +82,30 @@ that command does as root. Read it before you tap Approve.
 5. With `--sudo-shim`: put `/usr/local/lib/securitywarden/bin` first in the agent's PATH in its service settings
    (systemd: `Environment=PATH=/usr/local/lib/securitywarden/bin:/usr/local/bin:/usr/bin:/bin`). Restart the agent.
 
+## Several agents (one Linux user each)
+
+To keep agents apart (say a trading bot and a scanner bot, where only the trader should reach the broker key), run
+each as its own Linux user, each with its own machine tokens in its own home folder. Then set sw-sudo up for each:
+
+```bash
+sudo sw-sudo install --agent-user trader --sudo-shim      # the trader's sw-sudo token's setup code
+sudo sw-sudo install --agent-user scanner                 # the scanner's: adds it, keeps the trader
+sw-sudo list                                              # who's set up, and each one's token file
+sudo sw-sudo uninstall --agent-user scanner               # remove one (its token and sudoers line)
+```
+
+Each agent user gets **its own sw-sudo token** (make one per agent on the website, e.g. `sw-sudo trader` and
+`sw-sudo scanner`), so every request shows which agent asked, each can have its own rules (the scanner might get
+`system.run=deny` apart from `systemctl status`), and revoking one leaves the others working. Also:
+
+- a request one agent left waiting (`--no-wait`) can be finished only by the agent user that asked;
+- a program or file **any** agent user could change is refused for all of them, so one bot can't get a command
+  approved for another and then swap what it runs;
+- every agent uses the same server; running `install` again for a user already set up replaces that user's token.
+
+Set-ups from before 0.7.23 (one agent, `/etc/securitywarden/sw-sudo.token`) keep working; adding a second agent keeps
+the first one's token where it is.
+
 ## How the agent knows
 
 - **The `system_run` tool.** When sw-sudo is set up for the user the agent runs as, the agent's aiSecurityWarden MCP
@@ -95,6 +121,7 @@ that command does as root. Read it before you tap Approve.
   sudo rights), so nothing runs as root unapproved either way.
 
 `sudo sw-sudo check -- COMMAND` shows what would be asked (or why it would be refused) without asking.
-`sudo sw-sudo uninstall` removes the sudoers line, the settings and the token file; revoke the token on the website.
+`sudo sw-sudo uninstall` removes the sudoers lines, the settings and the token files; `--agent-user USER` removes
+only that agent. Revoke the token(s) on the website too.
 
 Windows (`sw-elevate`, a service over a named pipe) is planned.

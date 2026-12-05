@@ -9,12 +9,16 @@ and what the command is, asks aiSecurityWarden with its own machine token (``sys
 digest), waits for the owner's decision under the token's action rules, re-checks the command and runs it once, with
 no shell and a clean environment. The helper's token sits in a root-only file the agent can't read.
 
+Several agents (0.7.23): ``sw-sudo install --agent-user USER`` again for another user adds it. Each agent user gets
+its own sw-sudo token (``/etc/securitywarden/sw-sudo.<user>.token``), so the owner sees which agent asked and can give
+each its own rules, and a request one agent left waiting can't be run by another.
+
 Design: project doc SecurityWarden-privileged-commands.md. Guards (refused before anything is asked):
 
-- the caller must be the configured agent user (``SUDO_UID``, set by sudo, not by the caller);
+- the caller must be one of the configured agent users (``SUDO_UID``, set by sudo, not by the caller);
 - shells, interpreters, editors, pagers and other programs that run arbitrary commands are refused (a person
   approving ``bash -c ...`` would be handing over root), as are user and sudo management programs;
-- a program, or any argument naming a file, that the agent user could change is refused (approving
+- a program, or any argument naming a file, that any agent user could change is refused (approving
   ``/home/hermes/fix.sh`` would approve whatever the file says when it runs);
 - known option tricks that run commands (``apt -o``, ``find -exec``, ``tar --to-command`` ...) are refused;
 - arguments naming the helper's own files, sudoers, passwd/shadow/group are refused;
@@ -32,6 +36,7 @@ import argparse
 import getpass
 import json
 import os
+import re
 import shlex
 import shutil
 import socket
@@ -103,7 +108,9 @@ PROTECTED_PATHS = ("/etc/sudoers", "/etc/sudoers.d", CONFIG_DIR, "/etc/passwd", 
                    "/etc/gshadow", STATE_DIR, "/root/.ssh", "/etc/pam.d", "/etc/security")
 
 DEFAULT_CONFIG: dict[str, Any] = {
-    "server": None, "agent_user": None, "agent_uid": None, "token_file": TOKEN_PATH,
+    "server": None,
+    "agents": [],                 # [{"user": "hermes", "uid": 1001, "token_file": "/etc/securitywarden/sw-sudo.hermes.token"}]
+    "agent_user": None, "agent_uid": None, "token_file": TOKEN_PATH,     # before 0.7.23: one agent (still read)
     "command_timeout": 600,       # seconds a command may run
     "wait": 900,                  # seconds to wait for a decision before giving up (the request stays open)
     "max_output": 1024 * 1024,    # bytes of stdout and of stderr passed back
@@ -112,6 +119,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "shim": None,                 # the sudo shim's folder, if installed (install --sudo-shim)
 }
 SHIM_DIR = "/usr/local/lib/securitywarden/bin"
+DEFAULT_SERVER = "https://app.aisecuritywarden.com"
+USER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,31}$")     # safe in a file name and a sudoers line
 
 
 class Refused(Exception):
@@ -136,9 +145,30 @@ def load_config(path: str = CONFIG_PATH) -> dict[str, Any]:
     if not isinstance(raw, dict) or set(raw) - set(DEFAULT_CONFIG):
         raise Refused(f"{path}: unknown settings")
     cfg = {**DEFAULT_CONFIG, **raw}
-    if not isinstance(cfg["agent_uid"], int) or not cfg["server"]:
-        raise Refused(f"{path} needs server and agent_uid; run: sudo sw-sudo install")
+    cfg["agents"] = agents_of(cfg)
+    if not cfg["agents"] or not cfg["server"]:
+        raise Refused(f"{path} needs server and at least one agent; run: sudo sw-sudo install")
     return cfg
+
+
+def agents_of(cfg: dict[str, Any]) -> list[dict[str, Any]]:
+    """The configured agent users: the ``agents`` list, or the one agent of a config written before 0.7.23."""
+    raw = cfg.get("agents") or []
+    if not raw and isinstance(cfg.get("agent_uid"), int):
+        raw = [{"user": cfg.get("agent_user") or str(cfg["agent_uid"]), "uid": cfg["agent_uid"],
+                "token_file": cfg.get("token_file") or TOKEN_PATH}]
+    out, seen = [], set()
+    for a in raw if isinstance(raw, list) else ():
+        if not (isinstance(a, dict) and set(a) <= {"user", "uid", "token_file"} and isinstance(a.get("uid"), int)
+                and a["uid"] > 0 and isinstance(a.get("user"), str) and a["user"]
+                and isinstance(a.get("token_file"), str)
+                and os.path.dirname(os.path.normpath(a["token_file"])) == CONFIG_DIR):
+            raise Refused(f"unreadable agent entry in {CONFIG_PATH}: {a!r}")
+        if a["uid"] in seen:
+            raise Refused(f"{CONFIG_PATH}: uid {a['uid']} listed twice")
+        seen.add(a["uid"])
+        out.append(dict(a))
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -147,22 +177,26 @@ def load_config(path: str = CONFIG_PATH) -> dict[str, Any]:
 
 @dataclass
 class Agent:
-    """Who must not be able to change what runs."""
+    """Who must not be able to change what runs: the calling agent user and every other configured agent user (one
+    agent mustn't get a command approved for another that it can then change), with all their groups."""
     uid: int
     gids: frozenset[int] = field(default_factory=frozenset)
+    others: frozenset[int] = field(default_factory=frozenset)      # the other agent users' uids
 
     @classmethod
-    def of(cls, uid: int) -> "Agent":
-        try:
-            pw = pwd.getpwuid(uid)
-            gids = set(os.getgrouplist(pw.pw_name, pw.pw_gid))
-        except KeyError:
-            gids = set()
-        return cls(uid, frozenset(gids))
+    def of(cls, uid: int, others: tuple[int, ...] | list[int] | frozenset[int] = ()) -> "Agent":
+        gids: set[int] = set()
+        for u in {uid, *others}:
+            try:
+                pw = pwd.getpwuid(u)
+                gids.update(os.getgrouplist(pw.pw_name, pw.pw_gid))
+            except KeyError:
+                pass
+        return cls(uid, frozenset(gids), frozenset(others) - {uid})
 
     def can_write(self, st: os.stat_result) -> bool:
         m = st.st_mode
-        if st.st_uid == self.uid:
+        if st.st_uid == self.uid or st.st_uid in self.others:
             return True
         if m & stat.S_IWGRP and st.st_gid in self.gids:
             return True
@@ -181,7 +215,7 @@ def agent_can_change(path: str, agent: Agent) -> str | None:
             st = None
         if st is not None:
             if agent.can_write(st):
-                return f"{p} can be changed by the agent's user"
+                return f"{p} can be changed by an agent's user"
             if stat.S_ISLNK(st.st_mode):
                 target = os.path.join(os.path.dirname(p), os.readlink(p))
                 if target in seen:
@@ -384,18 +418,30 @@ def _client(cfg: dict[str, Any]) -> Any:
 
 
 def _caller(ctx: Context) -> tuple[Agent, str]:
+    agent, name, _entry = _caller_entry(ctx)
+    return agent, name
+
+
+def _caller_entry(ctx: Context) -> tuple[Agent, str, dict[str, Any]]:
     if ctx.euid != 0:
         raise Refused("run it through sudo: sudo sw-sudo -- COMMAND ARGS...")
     if ctx.sudo_uid is None or not ctx.sudo_uid.isdigit():
-        raise Refused("only the agent's user may use sw-sudo, through sudo")
+        raise Refused("only an agent's user may use sw-sudo, through sudo")
     uid = int(ctx.sudo_uid)
-    if uid != ctx.config["agent_uid"]:
-        raise Refused("only the configured agent user may use sw-sudo")
+    agents = agents_of(ctx.config)
+    entry = next((a for a in agents if a["uid"] == uid), None)
+    if entry is None:
+        raise Refused("only a configured agent user may use sw-sudo")
     try:
         name = pwd.getpwuid(uid).pw_name
     except KeyError:
         name = str(uid)
-    return Agent.of(uid), name
+    return Agent.of(uid, [a["uid"] for a in agents]), name, entry
+
+
+def _client_for(ctx: Context, entry: dict[str, Any]) -> Any:
+    """The client with the calling agent's own sw-sudo token."""
+    return ctx.client_factory({**ctx.config, "token_file": entry["token_file"]})
 
 
 def _write_out(ctx: Context, code: int, out: bytes, err: bytes, cut: bool) -> int:
@@ -423,13 +469,13 @@ def _save_pending(ctx: Context, rid: str, data: dict[str, Any]) -> None:
 def run(argv: list[str], ctx: Context, *, wait: bool = True, reason: str | None = None) -> int:
     from .client.api import ApprovalError
     try:
-        agent, user = _caller(ctx)
+        agent, user, entry = _caller_entry(ctx)
         real = check_command(argv, agent, ctx.config.get("allow_programs") or ())
     except Refused as e:
         print(f"sw-sudo: refused: {e}", file=ctx.err)
         return _emit(ctx, "refused", EXIT_REFUSED, reason=str(e))
     args = request_args(argv, real, ctx.host, user)
-    client = ctx.client_factory(ctx.config)
+    client = _client_for(ctx, entry)
     try:
         req = client.request_action(ACTION, args, summary_for(argv, real, ctx.host, user, reason), risk="high",
                                     scope=command_scope(argv, real))
@@ -438,7 +484,7 @@ def run(argv: list[str], ctx: Context, *, wait: bool = True, reason: str | None 
         return _emit(ctx, "denied", EXIT_DENIED, reason="the owner's rules deny this command")
     if req["status"] == "pending":
         _save_pending(ctx, req["request_id"], {"argv": argv, "real": real, "args": args, "nonce": req["nonce"],
-                                               "digest": req["digest"]})
+                                               "digest": req["digest"], "uid": entry["uid"]})
         if not wait:
             print(f"sw-sudo: waiting for approval (match code {req['match']}). Check later with: "
                   f"sudo sw-sudo --status {req['request_id']}", file=ctx.err)
@@ -506,14 +552,17 @@ def status(rid: str, ctx: Context) -> int:
     """For a request left waiting (--no-wait, or the wait ran out): run it if it was approved since."""
     from .client.api import ApprovalError
     try:
-        _caller(ctx)
+        _agent, _user, entry = _caller_entry(ctx)
         path = _pending_path(ctx, rid)
         with open(path, encoding="utf-8") as f:
             p = json.load(f)
+        # only the agent user that asked may run it (requests saved before 0.7.23 have no uid: one agent then)
+        if p.get("uid", entry["uid"] if len(agents_of(ctx.config)) == 1 else None) != entry["uid"]:
+            raise Refused("that request was asked by another agent user")
     except (Refused, OSError, ValueError) as e:
         print(f"sw-sudo: {e}", file=ctx.err)
         return _emit(ctx, "unknown", EXIT_REFUSED, reason="no request waiting with that id (finished, or never asked)")
-    client = ctx.client_factory(ctx.config)
+    client = _client_for(ctx, entry)
     try:
         st = client.check_action(rid, p["nonce"], p["digest"])
     except ApprovalError as e:
@@ -587,13 +636,50 @@ def install_shim(exe: str, folder: str = SHIM_DIR) -> str:
     return path
 
 
-def install(agent_user: str, server: str, *, read_code: Callable[[], str] = lambda: getpass.getpass(
-        "One-time setup code from the website (Tokens → the sw-sudo token → Set up): "),
+def agent_token_path(user: str) -> str:
+    return os.path.join(CONFIG_DIR, f"sw-sudo.{user}.token")
+
+
+def sudoers_text(agents: list[dict[str, Any]], exe: str) -> str:
+    lines = ["# aiSecurityWarden: these agent users ask for root one command at a time (sw-sudo)"]
+    lines += [f"{a['user']} ALL=(root) NOPASSWD: {exe}" for a in agents]
+    return "\n".join(lines) + "\n"
+
+
+def _existing_config() -> dict[str, Any] | None:
+    """The current set-up, to add an agent to; None if there's none. A broken one stops the install."""
+    if not os.path.exists(CONFIG_PATH):
+        return None
+    return load_config(CONFIG_PATH)
+
+
+def _write_config_and_sudoers(cfg: dict[str, Any], run_visudo: Callable[[str], bool] | None) -> bool:
+    """sudoers first (checked by visudo), then the config. False (nothing changed) if visudo refuses."""
+    tmp = SUDOERS_PATH + ".tmp"
+    _write_root_file(tmp, sudoers_text(cfg["agents"], cfg["exe"]), 0o440)
+    ok = (run_visudo or (lambda p: subprocess.run(["visudo", "-cf", p], capture_output=True).returncode == 0))(tmp)
+    if not ok:
+        os.remove(tmp)
+        print("sw-sudo: visudo refused the sudoers lines; nothing changed", file=sys.stderr)
+        return False
+    clean = {k: v for k, v in cfg.items() if k not in ("agent_user", "agent_uid", "token_file")}
+    _write_root_file(CONFIG_PATH, json.dumps(clean, indent=1) + "\n", 0o644)
+    os.replace(tmp, SUDOERS_PATH)
+    return True
+
+
+def install(agent_user: str, server: str | None, *, read_code: Callable[[], str] = lambda: getpass.getpass(
+        "One-time setup code from the website (Tokens → this agent's sw-sudo token → Set up): "),
             exe: str | None = None, run_visudo: Callable[[str], bool] | None = None,
             out: Any = sys.stdout, sudo_shim: bool = False) -> int:
+    """Set sw-sudo up for ``agent_user``, or add that user to an existing set-up (each agent user has its own
+    token). Running it again for a user already set up replaces that user's token."""
     from .client.setup import setup_from_code
     if os.geteuid() != 0:
         print("sw-sudo install must run as root (sudo sw-sudo install ...)", file=sys.stderr)
+        return EXIT_REFUSED
+    if not USER_RE.match(agent_user):
+        print(f"{agent_user!r} isn't a user name sw-sudo can use", file=sys.stderr)
         return EXIT_REFUSED
     try:
         pw = pwd.getpwnam(agent_user)
@@ -603,47 +689,56 @@ def install(agent_user: str, server: str, *, read_code: Callable[[], str] = lamb
     if pw.pw_uid == 0:
         print("the agent user must not be root: run the agent as its own limited user", file=sys.stderr)
         return EXIT_REFUSED
-    agent = Agent.of(pw.pw_uid)
+    try:
+        old = _existing_config()
+    except Refused as e:
+        print(f"sw-sudo: the current set-up can't be read ({e}); fix it or run: sudo sw-sudo uninstall",
+              file=sys.stderr)
+        return EXIT_REFUSED
+    server = server or (old or {}).get("server") or DEFAULT_SERVER
+    if old and old["server"].rstrip("/") != server.rstrip("/"):
+        print(f"sw-sudo is set up with {old['server']} on this machine; every agent uses that server "
+              f"(leave out --server, or run sudo sw-sudo uninstall first)", file=sys.stderr)
+        return EXIT_REFUSED
+    others = [a for a in (old or {}).get("agents", []) if a["uid"] != pw.pw_uid and a["user"] != agent_user]
+    agent = Agent.of(pw.pw_uid, [a["uid"] for a in others])
     exe = exe or self_path()
     problems = check_installation(agent, exe)
     if problems:
-        print("sw-sudo: refused: the agent's user could change sw-sudo itself, which then runs as root:\n  "
+        print("sw-sudo: refused: an agent's user could change sw-sudo itself, which then runs as root:\n  "
               + "\n  ".join(problems) + "\nInstall aiSecurityWarden for root, e.g. sudo pipx install --global "
               "aisecuritywarden (or a root-owned venv in /opt), and run that sw-sudo.", file=sys.stderr)
         return EXIT_REFUSED
     os.makedirs(CONFIG_DIR, mode=0o755, exist_ok=True)
+    mine = next((a for a in (old or {}).get("agents", []) if a["uid"] == pw.pw_uid), None)
+    token_path = mine["token_file"] if mine else agent_token_path(agent_user)
     try:
-        cred, path = setup_from_code(server, read_code().strip(), TOKEN_PATH, replace=os.path.exists(TOKEN_PATH))
+        cred, path = setup_from_code(server, read_code().strip(), token_path, replace=os.path.exists(token_path))
     except Exception as e:  # noqa: BLE001 (shown, not logged)
         print(f"sw-sudo: the setup code didn't work: {e}", file=sys.stderr)
         return EXIT_REFUSED
     os.chown(path, 0, 0)
     os.chmod(path, 0o600)
-    cfg = {**DEFAULT_CONFIG, "server": server, "agent_user": agent_user, "agent_uid": pw.pw_uid, "token_file": path,
-           "exe": exe, "shim": SHIM_DIR if sudo_shim else None}
-    _write_root_file(CONFIG_PATH, json.dumps(cfg, indent=1) + "\n", 0o644)
-    line = f"# aiSecurityWarden: the agent asks for root one command at a time (sw-sudo)\n" \
-           f"{agent_user} ALL=(root) NOPASSWD: {exe}\n"
-    tmp = SUDOERS_PATH + ".tmp"
-    _write_root_file(tmp, line, 0o440)
-    ok = (run_visudo or (lambda p: subprocess.run(["visudo", "-cf", p], capture_output=True).returncode == 0))(tmp)
-    if not ok:
-        os.remove(tmp)
-        print("sw-sudo: visudo refused the sudoers line; nothing changed in sudoers", file=sys.stderr)
+    agents = others + [{"user": agent_user, "uid": pw.pw_uid, "token_file": path}]
+    shim = SHIM_DIR if (sudo_shim or (old or {}).get("shim")) else None
+    cfg = {**DEFAULT_CONFIG, **{k: v for k, v in (old or {}).items() if k in DEFAULT_CONFIG},
+           "server": server, "agents": agents, "exe": exe, "shim": shim}
+    if not _write_config_and_sudoers(cfg, run_visudo):
         return EXIT_REFUSED
-    os.replace(tmp, SUDOERS_PATH)
     shim_note = ""
-    if sudo_shim:
-        shim = install_shim(exe)
-        why = agent_can_change(shim, agent)
+    if shim:
+        shim_path = install_shim(exe)
+        why = agent_can_change(shim_path, agent)
         if why:
-            print(f"sw-sudo: the sudo shim can be changed by the agent ({why}); remove it", file=sys.stderr)
-        shim_note = (f"\n\nsudo shim: {shim}. Put {SHIM_DIR} first in the agent's PATH, in its service settings,\n"
+            print(f"sw-sudo: the sudo shim can be changed by an agent ({why}); remove it", file=sys.stderr)
+        shim_note = (f"\n\nsudo shim: {shim_path}. Put {SHIM_DIR} first in the agent's PATH, in its service settings,\n"
                      f"e.g. for a systemd service: Environment=PATH={SHIM_DIR}:/usr/local/bin:/usr/bin:/bin\n"
                      f"Then a plain 'sudo COMMAND' from the agent asks for approval too.")
+    users = ", ".join(a["user"] for a in agents)
     print(f"Set up. {agent_user} can now run: sudo sw-sudo -- COMMAND ARGS...\n"
-          f"Token {cred.id} stored in {path} (root only).\n\n"
-          "On the website, for this token: turn session approval off (it reads no secrets; every command is\n"
+          f"Token {cred.id} stored in {path} (root only).\n"
+          + (f"Agent users set up on this machine: {users} (each with its own token).\n" if len(agents) > 1 else "")
+          + "\nOn the website, for this token: turn session approval off (it reads no secrets; every command is\n"
           "approved by its action rules) and add rules like these (first match wins):\n  "
           + "\n  ".join(SUGGESTED_RULES)
           + f"\n\nCheck that {agent_user} has no other sudo rights (sudo -l -U {agent_user}).\n"
@@ -661,17 +756,52 @@ def _write_root_file(path: str, text: str, mode: int) -> None:
     os.replace(path + ".new", path)
 
 
-def uninstall() -> int:
+def uninstall(agent_user: str | None = None, *, run_visudo: Callable[[str], bool] | None = None) -> int:
+    """Remove one agent user (its token and sudoers line), or everything."""
     if os.geteuid() != 0:
         print("sw-sudo uninstall must run as root", file=sys.stderr)
         return EXIT_REFUSED
-    for p in (SUDOERS_PATH, CONFIG_PATH, TOKEN_PATH, os.path.join(SHIM_DIR, "sudo")):
-        try:
-            os.remove(p)
-            print(f"removed {p}")
-        except FileNotFoundError:
-            pass
-    print("Revoke the sw-sudo token on the website too.")
+    try:
+        cfg = _existing_config()
+    except Refused:
+        cfg = None
+    if agent_user and cfg:
+        gone = [a for a in cfg["agents"] if a["user"] == agent_user]
+        if not gone:
+            print(f"{agent_user} isn't set up for sw-sudo (set up: {', '.join(a['user'] for a in cfg['agents'])})",
+                  file=sys.stderr)
+            return EXIT_REFUSED
+        rest = [a for a in cfg["agents"] if a["user"] != agent_user]
+        if rest:
+            if not _write_config_and_sudoers({**cfg, "agents": rest}, run_visudo):
+                return EXIT_REFUSED
+            _remove(gone[0]["token_file"])
+            print(f"{agent_user} can no longer use sw-sudo. Revoke its sw-sudo token on the website too.")
+            return 0
+    tokens = {TOKEN_PATH, *(a["token_file"] for a in (cfg or {}).get("agents", []))}
+    for p in (SUDOERS_PATH, CONFIG_PATH, *sorted(tokens), os.path.join(SHIM_DIR, "sudo")):
+        _remove(p)
+    print("Revoke the sw-sudo token(s) on the website too.")
+    return 0
+
+
+def _remove(path: str) -> None:
+    try:
+        os.remove(path)
+        print(f"removed {path}")
+    except FileNotFoundError:
+        pass
+
+
+def list_agents(out: Any = sys.stdout) -> int:
+    try:
+        cfg = load_config(CONFIG_PATH)
+    except Refused as e:
+        print(f"sw-sudo: {e}", file=sys.stderr)
+        return EXIT_REFUSED
+    print(f"server: {cfg['server']}", file=out)
+    for a in cfg["agents"]:
+        print(f"{a['user']} (uid {a['uid']}): token {a['token_file']}", file=out)
     return 0
 
 
@@ -686,18 +816,24 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_REFUSED
     if argv[:1] == ["install"]:
         p = argparse.ArgumentParser(prog="sw-sudo install", description="Set sw-sudo up (as root).")
-        p.add_argument("--agent-user", required=True, help="the limited user the AI agent runs as")
-        p.add_argument("--server", default="https://app.aisecuritywarden.com")
+        p.add_argument("--agent-user", required=True,
+                       help="the limited user the AI agent runs as (run again for another agent's user to add it)")
+        p.add_argument("--server", help=f"default: the server already set up here, else {DEFAULT_SERVER}")
         p.add_argument("--sudo-shim", action="store_true",
                        help=f"also install a 'sudo' in {SHIM_DIR} that turns plain 'sudo COMMAND' into sw-sudo")
         a = p.parse_args(argv[1:])
         return install(a.agent_user, a.server, sudo_shim=a.sudo_shim)
     if argv[:1] == ["uninstall"]:
-        return uninstall()
+        p = argparse.ArgumentParser(prog="sw-sudo uninstall", description="Remove sw-sudo, or one agent user from it.")
+        p.add_argument("--agent-user", help="remove only this agent user (its token and sudoers line)")
+        return uninstall(p.parse_args(argv[1:]).agent_user)
+    if argv[:1] == ["list"]:
+        return list_agents()
     p = argparse.ArgumentParser(
         prog="sw-sudo", usage="sudo sw-sudo [--no-wait] [--reason TEXT] -- COMMAND ARGS...\n"
                               "       sudo sw-sudo --status REQUEST_ID\n       sudo sw-sudo check -- COMMAND ARGS...\n"
-                              "       sudo sw-sudo install --agent-user USER [--server URL] [--sudo-shim]",
+                              "       sudo sw-sudo install --agent-user USER [--server URL] [--sudo-shim]\n"
+                              "       sudo sw-sudo uninstall [--agent-user USER]\n       sw-sudo list",
         description="Run one command as root after a person approves it in aiSecurityWarden.")
     p.add_argument("--no-wait", action="store_true", help="ask and return at once (exit 75 while waiting)")
     p.add_argument("--reason", help="a short note shown to the person deciding (why the agent needs it)")

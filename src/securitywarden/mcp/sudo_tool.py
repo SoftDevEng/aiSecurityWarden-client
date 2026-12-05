@@ -1,7 +1,7 @@
 """The ``system_run`` tool: root commands through sw-sudo, for agents that run as a limited user (Linux).
 
 Offered by sw-mcp only when sw-sudo is set up on this machine for the user sw-mcp runs as
-(``/etc/securitywarden/sw-sudo.json`` names this user). The tool doesn't hold or use any aiSecurityWarden token: it
+(``/etc/securitywarden/sw-sudo.json`` lists this user among its agents). The tool doesn't hold or use any aiSecurityWarden token: it
 runs ``sudo -n <sw-sudo> --json --no-wait -- COMMAND``, and sw-sudo (as root, with its own root-only token) checks
 the command, asks the owner and runs it once approved. So the agent gets the usual "waiting_for_approval" answer at
 once and checks back with ``check_approval``, like any other aiSecurityWarden action.
@@ -60,9 +60,10 @@ class SudoTool:
                 cfg = json.load(f)
         except (OSError, ValueError):
             return None
-        if not isinstance(cfg, dict) or cfg.get("agent_uid") != self._uid() or not cfg.get("exe"):
+        if not isinstance(cfg, dict) or not cfg.get("exe"):
             return None
-        return cfg
+        uids = {a.get("uid") for a in cfg.get("agents") or [] if isinstance(a, dict)} or {cfg.get("agent_uid")}
+        return cfg if self._uid() in uids else None
 
     def available(self) -> bool:
         return self._config() is not None
