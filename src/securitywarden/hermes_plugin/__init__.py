@@ -215,11 +215,11 @@ class AiSecurityWardenSource(SecretSource):
     def fetch(self, cfg: dict, home_path: Path) -> FetchResult:
         result = FetchResult()
         try:
-            return self._fetch(cfg if isinstance(cfg, dict) else {}, result)
+            return self._fetch(cfg if isinstance(cfg, dict) else {}, result, profile_name(home_path))
         except Exception as e:   # the contract: never raise
             return result.fail(f"aiSecurityWarden source failed: {type(e).__name__}", ErrorKind.INTERNAL)
 
-    def _fetch(self, cfg: dict, result: FetchResult) -> FetchResult:
+    def _fetch(self, cfg: dict, result: FetchResult, profile: str = "") -> FetchResult:
         swctl = find_swctl(cfg)
         if not swctl:
             where = f" at {_str(cfg, 'swctl')}" if _str(cfg, "swctl") else " on PATH"
@@ -229,7 +229,7 @@ class AiSecurityWardenSource(SecretSource):
         total = self.fetch_timeout_seconds(cfg)
         budget = total - 5.0 if total > 10 else total * 0.9
         try:
-            proc = self._run(self.argv(swctl, cfg), budget)
+            proc = self._run(self.argv(swctl, cfg), budget, profile)
         except RuntimeError as e:
             text = str(e)
             kind = ErrorKind.TIMEOUT if "timed out" in text else ErrorKind.BINARY_MISSING
@@ -264,7 +264,7 @@ class AiSecurityWardenSource(SecretSource):
         return result
 
     @staticmethod
-    def _run(argv: list[str], timeout: float):
+    def _run(argv: list[str], timeout: float, profile: str = ""):
         if _provider_env is not None:
             env = _provider_env(allow_env=SW_ENV)
         else:  # pragma: no cover - older Hermes
@@ -273,6 +273,10 @@ class AiSecurityWardenSource(SecretSource):
                                            "SystemRoot", "TEMP", "TMP", "TMPDIR", "XDG_CONFIG_HOME")}
         env["NO_COLOR"] = "1"
         env["PYTHONIOENCODING"] = "utf-8"
+        # for the activity log (0.7.24): this sign-in is the Hermes plugin, for this profile; names only
+        env["SW_CALLER"] = "hermes plugin"
+        if profile:
+            env["SW_HERMES_PROFILE"] = profile
         if _run_cli is not None:
             proc = _run_cli(argv, env=env, timeout=timeout, label="swctl",
                             timeout_message=f"swctl timed out after {timeout:.0f}s (an approval still waiting?)")
@@ -288,6 +292,16 @@ class AiSecurityWardenSource(SecretSource):
         proc.stdout = proc.stdout or ""
         proc.stderr = _scrub_ansi(proc.stderr or "") if _scrub_ansi else (proc.stderr or "")
         return proc
+
+
+def profile_name(home_path: Any) -> str:
+    """The Hermes profile a home folder belongs to: ``<name>`` for ``.../profiles/<name>``, else "default"."""
+    try:
+        p = Path(home_path)
+        name = p.name if p.parent.name == "profiles" else "default"
+        return "".join(ch for ch in name if ch.isalnum() or ch in "_.-")[:40]
+    except Exception:  # noqa: BLE001
+        return ""
 
 
 def register(ctx) -> None:
