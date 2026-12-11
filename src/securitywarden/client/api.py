@@ -149,9 +149,10 @@ class SecurityWardenClient:
                 return self._take_session(r)
         proof = {"id": self.cred.id, "secret": self.cred.secret, "nonce": crypto.new_nonce()}
         if self.cred.kind != "a":
-            from .origin import origin      # what started this client, for the person approving the session
-            if names := origin():
-                proof["origin"] = names
+            # what started this client and who's signing in, for the person approving and the activity log;
+            # when the machine last started, so the server can log a restart (origin.py)
+            from .origin import sign_in_details
+            proof.update(sign_in_details())
         if self._mfa_session:
             proof["mfa_session"] = self._mfa_session
         r = self.http.post(f"{self.base}/v1/auth", json=proof)

@@ -778,6 +778,16 @@ on the website, for people and as a fallback); the website's token set-up shows 
   sub-command word; no paths, no other arguments. The website, phone messages, `swctl approvals list`, swadmin and
   the audit log show it on the session request as "started by ... (as the machine reports it)". It is unverified (the
   machine reports it) and sent in plain text like the address; `SW_SEND_ORIGIN=0` turns it off.
+- Who is signing in, and machine restarts (0.7.24): with `origin`, machine tokens also send
+  `caller` = `{"program", "profile", "user"}` (the program as a short name like `swctl export` or `sw-mcp serve`, or
+  `hermes plugin` when the Hermes plugin runs swctl, which sets `SW_CALLER` and `SW_HERMES_PROFILE`; the Hermes profile
+  from that or `HERMES_HOME`; the local user name) and `boot` = `{"t": unix seconds, "id": "..."}` (when the machine
+  last started; Linux also sends `/proc/sys/kernel/random/boot_id`, Windows and macOS times can be a second or two
+  off). Names and numbers only. The server writes the caller and origin into the `auth` entry of the activity log, so
+  a bot running `swctl export` in a terminal reads differently from Hermes starting, and logs `machine.restart` once
+  per boot (per account) when a token signs in from a machine that started since that token last signed in.
+  Unverified, like `origin`: it helps a person read the log, it doesn't gate anything. `SW_SEND_ORIGIN=0` turns all
+  three off. Servers before this ignore the extra fields.
 - Code execution is the boundary: an agent that can run code as the same user can start any MCP entry on the
   machine itself (`sw-mcp serve` with that entry's settings), whether or not its agent app lists the tools. What
   holds it is the server: the session approval, the token's rules and its connectors. To keep a bot to its own

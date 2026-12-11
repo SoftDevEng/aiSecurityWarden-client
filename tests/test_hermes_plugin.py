@@ -151,6 +151,19 @@ def test_only_sw_settings_reach_swctl(source, tmp_path, monkeypatch):
 
 
 @posix_only
+def test_swctl_is_told_it_is_the_plugin_and_for_which_profile(source, tmp_path):
+    """For the activity log (0.7.24): "hermes plugin" and the profile, names only."""
+    swctl = fake_swctl(tmp_path, 'print(json.dumps({"C": os.environ.get("SW_CALLER", ""), '
+                                 '"P": os.environ.get("SW_HERMES_PROFILE", "-")}))')
+    home = tmp_path / ".hermes" / "profiles" / "spyder"
+    home.mkdir(parents=True)
+    r = source.fetch({"enabled": True, "swctl": swctl}, home)
+    assert r.secrets == {"C": "hermes plugin", "P": "spyder"}
+    r = source.fetch({"enabled": True, "swctl": swctl}, tmp_path / ".hermes")
+    assert r.secrets["P"] == "default"
+
+
+@posix_only
 @pytest.mark.parametrize("code,message,kind", [
     (3, "can't reach the server: ConnectError: [Errno 111] Connection refused", ErrorKind.NETWORK),
     (4, "authentication failed (401): unauthorized (the token was revoked, expired or is wrong)",
@@ -250,6 +263,7 @@ def test_install_works_without_hermes(tmp_path):
 # version to the client version being released and put the new hash here.
 PLUGIN_RELEASES = {
     "0.7.16": "6cca0445539b1d42637ceb6a6245e67940fa7c0722dffcf7dd3ffcc4e6c1bef5",
+    "0.7.24": "d75a3e312566174a66429c21686c1655c49d0d204ab5415c196fc5aac90925f8",   # caller + profile for the log
 }
 
 
